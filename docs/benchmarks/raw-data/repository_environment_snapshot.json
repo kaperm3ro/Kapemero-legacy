@@ -1,0 +1,18 @@
+{
+    "schema_version":  1,
+    "capture_type":  "current_repository_and_shell_snapshot",
+    "captured_at_utc":  "2026-12-09T22:35:32.3606243Z",
+    "repository":  {
+                       "branch":  "feat/kapemero-sandybridge-hdd",
+                       "head_commit":  "1922468",
+                       "origin_url":  "https://github.com/kaperm3ro/Kapemero-legacy.git"
+                   },
+    "host":  {
+                 "os_version":  "Microsoft Windows NT 10.0.19045.0",
+                 "process_architecture":  "AMD64"
+             },
+    "selected_environment_variables":  {
+                                           "RUSTFLAGS":  "-C target-cpu=sandybridge"
+                                       },
+    "limitation":  "This file does not establish the historical runtime configuration for any prior benchmark boot."
+}
