@@ -84,6 +84,25 @@ pub fn try_inplace_avx2_to_avx1(
             buf[3] = 0x0C;
             ("vpblendd->vblendps", Mnemonic::Vblendps, false)
         }
+        Mnemonic::Vpmaskmovd
+            if buf[0] == 0xC4
+                && (buf[1] & 0x1F) == 0x02
+                && (buf[2] & 0x83) == 0x01
+                && matches!(buf[3], 0x8C | 0x8E) =>
+        {
+            buf[3] = if buf[3] == 0x8C { 0x2C } else { 0x2E };
+            ("vpmaskmovd->vmaskmovps", Mnemonic::Vmaskmovps, false)
+        }
+        Mnemonic::Vpmaskmovq
+            if buf[0] == 0xC4
+                && (buf[1] & 0x1F) == 0x02
+                && (buf[2] & 0x83) == 0x81
+                && matches!(buf[3], 0x8C | 0x8E) =>
+        {
+            buf[2] &= 0x7F;
+            buf[3] = if buf[3] == 0x8C { 0x2D } else { 0x2F };
+            ("vpmaskmovq->vmaskmovpd", Mnemonic::Vmaskmovpd, false)
+        }
         Mnemonic::Vpbroadcastd
             if instr.op1_kind() == OpKind::Memory && buf[0] == 0xC4 && buf[3] == 0x58 =>
         {
@@ -262,7 +281,7 @@ pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
                 stats.cave_lowered += 1;
                 stats.cave_bytes += scratch.len() + 5;
                 *stats.by_rule.entry(kind.rule_name()).or_insert(0) += 1;
-            } else if instr.mnemonic() == Mnemonic::Lzcnt && len == 4 && rel + 4 < code.len() {
+            } else if matches!(instr.mnemonic(), Mnemonic::Lzcnt | Mnemonic::Tzcnt) && len == 4 && rel + 4 < code.len() {
                 let mut peek = Decoder::with_ip(
                     64,
                     &code[rel + 4..code.len().min(rel + 19)],
@@ -270,10 +289,24 @@ pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
                     DecoderOptions::NONE,
                 );
                 let next_i = peek.decode();
+                let nlen = next_i.len();
                 if !next_i.is_invalid()
                     && let Some(kind) = codecave::classify_lzcnt_xor1f(&instr, &next_i)
                 {
                     let _ = dec.decode(); // consume fused xor
+                    pending_fused.push((instr.next_ip(), kind));
+                    continue;
+                }
+                if !next_i.is_invalid()
+                    && 4 + nlen >= 5
+                    && 4 + nlen <= 15
+                    && rel + 4 + nlen <= code.len()
+                    && next_i.flow_control() == iced_x86::FlowControl::Next
+                    && !next_i.is_ip_rel_memory_operand()
+                    && classify_instruction(&next_i).is_none()
+                    && let Some(kind) = codecave::classify_lzcnt_tzcnt_4b(&instr)
+                {
+                    let _ = dec.decode();
                     pending_fused.push((instr.next_ip(), kind));
                     continue;
                 }
@@ -472,7 +505,7 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                     extra_len: 0,
                     extra_kind: None,
                 });
-            } else if use_cave && instr.mnemonic() == Mnemonic::Lzcnt && len == 4 && rel + 4 < code.len() {
+            } else if use_cave && matches!(instr.mnemonic(), Mnemonic::Lzcnt | Mnemonic::Tzcnt) && len == 4 && rel + 4 < code.len() {
                 let mut peek = Decoder::with_ip(
                     64,
                     &code[rel + 4..code.len().min(rel + 19)],
@@ -480,6 +513,7 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                     DecoderOptions::NONE,
                 );
                 let next_i = peek.decode();
+                let nlen = next_i.len();
                 if !next_i.is_invalid()
                     && let Some(kind) = codecave::classify_lzcnt_xor1f(&instr, &next_i)
                 {
@@ -491,12 +525,41 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                         va: instr.ip(),
                         mid_va: instr.next_ip(),
                         next_va: next_i.next_ip(),
-                        total_len: 4 + next_i.len(),
+                        total_len: 4 + nlen,
                         kind,
                         orig_lzcnt,
                         is_silent: true,
                         extra_bytes: [0u8; 15],
                         extra_len: 0,
+                        extra_kind: None,
+                    });
+                    continue;
+                }
+                if !next_i.is_invalid()
+                    && 4 + nlen >= 5
+                    && 4 + nlen <= 15
+                    && rel + 4 + nlen <= code.len()
+                    && next_i.flow_control() == iced_x86::FlowControl::Next
+                    && !next_i.is_ip_rel_memory_operand()
+                    && classify_instruction(&next_i).is_none()
+                    && let Some(kind) = codecave::classify_lzcnt_tzcnt_4b(&instr)
+                {
+                    let _ = dec.decode();
+                    let mut orig_lzcnt = [0u8; 15];
+                    orig_lzcnt[..4].copy_from_slice(raw);
+                    let mut extra_bytes = [0u8; 15];
+                    extra_bytes[..nlen].copy_from_slice(&code[rel + 4..rel + 4 + nlen]);
+                    pending_fused.push(PendingFused {
+                        rel,
+                        va: instr.ip(),
+                        mid_va: instr.next_ip(),
+                        next_va: next_i.next_ip(),
+                        total_len: 4 + nlen,
+                        kind,
+                        orig_lzcnt,
+                        is_silent: true,
+                        extra_bytes,
+                        extra_len: nlen,
                         extra_kind: None,
                     });
                     continue;

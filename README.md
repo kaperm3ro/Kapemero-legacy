@@ -1,62 +1,56 @@
 # Kapemero-legacy
 
-**Projeto independente de engenharia de compatibilidade em Rust e Assembly x86_64 para rodar e estabilizar builds Xbox Series S de GTA VI em hardware legado (Intel Sandy Bridge de 2011 sem AVX2, AMD Polaris 8 GB, 16 GB DDR3 e HDD mecanico).**
+**An independent Rust and x86_64 Assembly compatibility runtime designed to run and stabilize Xbox Series S builds of GTA VI on legacy PC hardware (2011 Intel Sandy Bridge CPUs without AVX2, AMD Polaris 8 GB GPUs, 16 GB DDR3, and mechanical HDDs).**
 
-Desenvolvido e mantido por **Kaper (`kaperm3ro`)**.
+Created and maintained by **Kaper (`kaperm3ro`)**.
 
 ---
 
-## Proposito do Projeto
+## Why This Project Exists
 
-Titulos compilados para consoles modernos (Zen 2 + RDNA 2 + NVMe) falham imediatamente em PCs antigos: CPUs de 2011 nao possuem AVX2, FMA3, F16C, BMI1/2 ou LZCNT; GPUs Polaris nao possuem Mesh Shaders nem Ray Tracing; 16 GB DDR3 estouram sob carga de streaming; e HDDs mecanicos travam com filas paralelas de DirectStorage.
+Modern console titles compiled for AMD Zen 2 + RDNA 2 + NVMe fail immediately on older PCs:
+- **CPU:** 2011 Sandy Bridge processors lack AVX2, FMA3, F16C, BMI1/2, MOVBE, and LZCNT/TZCNT.
+- **GPU:** AMD Polaris (RX 580) lacks hardware Ray Tracing and native Mesh Shaders.
+- **Memory:** 16 GB DDR3 systems face heavy commit pressure and pagefile thrashing.
+- **Storage:** Mechanical HDDs stall under parallel DirectStorage read queues.
 
-O **Kapemero-legacy** resolve cada barreira com modulos proprios em Rust e Assembly, ja alcancando **4-5 FPS em 720p nativo** em cutscenes/exteriores 3D e **2,3-2,9 FPS** em interiores pesados de ~5.700 draws com 0 crashes e 0 TDRs na bancada de referencia.
+**Kapemero-legacy** solves each bottleneck with dedicated Rust/Assembly modules, achieving **5.6-7.0 FPS** in dense 3D prison interiors (4,200-5,500 draws/frame), **98.15% native ISA coverage**, and **0 crashes / 0 TDRs** on the reference test bench.
 
-## Bancada de Hardware Alvo (Validada)
+## Reference Test Bench (Validated)
 
-| Componente | Especificacao Real | Barreira Superada pelo Kapemero-legacy |
+| Component | Specification | Legacy Barrier Overcome |
 | :--- | :--- | :--- |
-| **CPU** | Intel Core i7-2600 (Sandy Bridge, 2011 - 4C/8T, AVX1/SSE4.2) | Sem AVX2, FMA3, F16C, BMI1/2, LZCNT/TZCNT, CLWB ou CLZERO |
-| **Placa-Mae** | Biostar H61 (PCIe 2.0 x16) | Banda limitada de upload CPU para VRAM |
-| **GPU** | AMD Radeon RX 580 2048SP 8 GB (Polaris / GCN 4.0) | Sem Mesh Shaders nativos, sem RT, driver Adrenalin 23.3.1 |
-| **Memoria** | 16 GB DDR3 + Pagefile fixo de 32 GB em SSD (~48 GB commit) | Pressao severa de commit e paginacao |
-| **Armazenamento** | HDD mecanico (assets do jogo) + SSD (cache persistente) | Latencia rotacional de seek em leituras DirectStorage |
+| **CPU** | Intel Core i7-2600 (Sandy Bridge, 2011 - 4C/8T, AVX1/SSE4.2) | No AVX2, FMA3, F16C, BMI1/2, MOVBE, LZCNT/TZCNT |
+| **Motherboard** | Biostar H61 (PCIe 2.0 x16) | Limited host-to-VRAM bus bandwidth |
+| **GPU** | AMD Radeon RX 580 2048SP 8 GB (Polaris / GCN 4.0) | No hardware RT, no native Mesh Shaders |
+| **RAM** | 16 GB DDR3 + 32 GB fixed SSD pagefile | Commit pressure (~17.1-17.6 GB) |
+| **Storage** | Mechanical HDD (game files) + SSD (persistent cache) | Rotational seek latency under DirectStorage |
 
----
+## Documentation
 
-## Status Atual do Projeto (Os 5 Pilares)
+- **[Project Roadmap (All 5 Pillars)](docs/ROADMAP.md)** - Non-technical and technical explanation of how the project is built.
+- **[Engineering Log (Boot #1 to Boot #19)](docs/ENGINEERING_LOG.md)** - Complete chronological record of every test, command, diagnostic, and fix.
+- **[Reproducible Benchmarks](docs/BENCHMARKS.md)** - Per-scene FPS, frametime, CPU/GPU breakdown, and methodology.
 
-| Pilar | Modulo / Escopo | Status | O que ja entrega na pratica |
-| :--- | :--- | :--- | :--- |
-| **Pilar 1** | `crates/kapemero-isa` + `safecopy.rs` | **Concluido (100%)** | **95,6% de cobertura nativa** (`61.916` in-place + `318.521` code caves W^X para BMI1/2, FMA3 reg/mem/rsp/rip, F16C, AVX2 256-bit reg/mem, broadcasts, vpermps/d, shifts e fusao 4B branch-safe). **22/22 testes aprovados no silicio Sandy Bridge**, VEH lock-free (`unhandled=0`) e `safecopy` 100% AVX1. |
-| **Pilar 2** | `crates/kapemero-hdd` | **Concluido (100%)** | Deteccao automatica de HDD rotacional, elevador C-LOOK, slab cache 512 KiB singleflight (128 MB) e cache persistente BLAKE3 em SSD (12 GB, ate 211 MB/s no boot quente). |
-| **Pilar 3** | GPU Polaris & Entrada 3D | **Concluido (100%)** | Resolucao `1280x720` nativa (`VICTORY_RENDER_SCALE=1.0`), `VICTORY_UPSCALER=6` (fim do `0xC0000094`), economia de ~4,8-7,4 GB de VRAM com drop mips, 0 TDRs e preset integrado `--preset kapemero-legacy`. |
-| **Pilar 4** | Otimizacao 3D & Iluminacao | **Reta Final (4-5 FPS atingidos)** | Build `--release` ThinLTO validado no Boot #16 (**4-5 FPS** em cutscenes/exterior e **2,3-2,9 FPS** em interiores de 5.7k draws; cache de shaders reduzido de 16 min para 40 s). Em ataque final: `copying back` (104-186 ms), alivio de RAM (19,3 GB em 16 GB DDR3), iluminacao no-RT/rostos pretos e onda final de VEH. |
-| **Pilar 5** | Release Final & Distribuicao | **Planejado** | Empacotamento final, guia de usuario para hardware legado e benchmark final consolidado. |
+## Quick Start (Windows x64 - Sandy Bridge Target)
 
-Consulte o historico tecnico completo do Boot #1 ao Boot #16 em [docs/DIARIO_DE_ENGENHARIA.md](docs/DIARIO_DE_ENGENHARIA.md).
-
----
-
-## Como Compilar e Executar (Alvo Sandy Bridge - Windows x64)
-
-### Pre-requisitos
+### Prerequisites
 - Rust Toolchain (`rustc` 1.88+ MSVC x86_64) + Visual Studio 2022 Build Tools (C++ / Windows SDK).
-- DirectX 12 Agility SDK (`D3D12Core.dll` 1.620.2+) na subpasta `D3D12/` ao lado do executavel.
-- `TdrDelay=10` e `TdrDdiDelay=10` configurados no registro do Windows para GPUs Polaris.
+- DirectX 12 Agility SDK (`D3D12Core.dll` 1.620.2+) inside `D3D12/` next to the binary.
+- Windows Registry `TdrDelay=10` and `TdrDdiDelay=10` for Polaris GPUs.
 
-### Compilacao (Producao ThinLTO)
+### Build (Release ThinLTO)
 ```powershell
 $env:RUSTFLAGS = "-C target-cpu=sandybridge"
 cargo build --release -p victory
 ```
 
-### Execucao com Preset Unificado
+### Run with Unified Preset
 ```powershell
 .\target\release\victory.exe run --preset kapemero-legacy "E:\Grand Theft Auto VI\game\game_scarlett_master.exe" --execute
 ```
 
-### Validacao no Silicio (22 Testes Unitarios)
+### Run Silicon Unit Tests (30/30 on Sandy Bridge)
 ```powershell
 $env:RUSTFLAGS = "-C target-cpu=sandybridge"
 cargo test --release -p kapemero-isa
@@ -64,7 +58,7 @@ cargo test --release -p kapemero-isa
 
 ---
 
-## Creditos, Base Tecnica e Aviso Legal
+## Credits & Legal Notice
 
-- **Creditos de Base:** Este projeto utiliza como base o runtime HLE/D3D12 do **victory-polaris** e as pesquisas iniciais do **OldWolf** e contribuidores da comunidade, mantendo integralmente a licenca original do repositorio.
-- **Aviso Legal:** Este repositorio contem exclusivamente codigo-fonte aberto de traducao de ISA, streaming, gestao de memoria e documentacao tecnica. Nenhum executavel de jogo, asset ou arquivo proprietario e distribuido aqui.
+- **Upstream Base:** Built on top of the **victory-polaris** HLE/D3D12 runtime and early research by **OldWolf** and community contributors, preserving the original repository license.
+- **Legal Notice:** This repository contains exclusively open-source ISA translation, storage, memory management, and documentation code. No game executables, assets, or proprietary files are distributed here.
