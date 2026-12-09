@@ -156,6 +156,9 @@ enum Command {
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX)]
         console: Console,
+        /// Hardware compatibility preset (e.g. kapemero-legacy for Sandy Bridge + Polaris 8GB + 16GB DDR3).
+        #[arg(long, value_enum)]
+        preset: Option<Preset>,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
         #[arg(last = true)]
@@ -179,6 +182,82 @@ enum Unimplemented {
 enum Console {
     SeriesX,
     SeriesS,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Preset {
+    KapemeroLegacy,
+}
+
+fn apply_preset(preset: Preset) {
+    match preset {
+        Preset::KapemeroLegacy => {
+            let defaults: &[(&str, &str)] = &[
+                ("VICTORY_SKIP_CPU_CHECK", "1"),
+                ("VICTORY_SANDYBRIDGE_BRIDGE", "1"),
+                ("VICTORY_SANDYBRIDGE_CAVE", "1"),
+                ("VICTORY_PROCESS_PRIORITY", "normal"),
+                ("VICTORY_TITLE_WATCHDOG", "0"),
+                ("VICTORY_DSTORAGE_HDD_SERIALIZE", "auto"),
+                ("VICTORY_HDD_ELEVATOR", "1"),
+                ("VICTORY_HDD_SLAB_MB", "128"),
+                ("VICTORY_BCPACK_CACHE", "1"),
+                ("VICTORY_BCPACK_CACHE_MB", "12288"),
+                ("VICTORY_OUTPUT", "1280x720"),
+                ("VICTORY_RENDER_SCALE", "1.0"),
+                ("VICTORY_UPSCALER", "6"),
+                ("VICTORY_VRAM_BUDGET_MB", "6656"),
+                ("VICTORY_TEXTURE_DROP_MIPS", "1"),
+                ("VICTORY_HALF_SHADOW", "1"),
+                ("VICTORY_SKIP_STRAND_HAIR", "0"),
+                ("VICTORY_SKIP_WC_LAND", "1"),
+                ("VICTORY_LASTING_PIPEWAIT", "1"),
+                ("VICTORY_LASTING_WAIT_MS", "250"),
+                ("VICTORY_NONLASTING_WAIT_MS", "16"),
+                ("VICTORY_SCREEN_WAIT_MS", "250"),
+                ("VICTORY_PIPELINE_WORKERS", "4"),
+                ("VICTORY_PIPELINE_LOWEST", "0"),
+                ("VICTORY_PIPELINE_BOOK", "1"),
+                ("VICTORY_STREAM_LOW", "1"),
+                ("VICTORY_LUT_SAMPLER_FIX", "1"),
+                ("VICTORY_DENORMALS", "1"),
+                ("VICTORY_PRIORITY_BOOST", "1"),
+                ("VICTORY_VIEW_CACHE_FINE", "1"),
+                ("VICTORY_COMING_AT_SUBMIT", "1"),
+                ("VICTORY_EXACT_FENCE_WAIT", "1"),
+                ("VICTORY_TARGETS_FAST", "1"),
+                ("VICTORY_THIN_LOCK_BATCH", "1"),
+                ("VICTORY_TABLE_FAST_HASH", "1"),
+                ("VICTORY_TABLE_CONTENT_DEDUP", "1"),
+                ("VICTORY_UAV_FOLD", "1"),
+                ("VICTORY_EMU_KEEP_BATCH", "1"),
+                ("VICTORY_MESH_MULTI_EI", "1"),
+                ("VICTORY_MESH_PACKED_IDX", "1"),
+                ("VICTORY_AMBIENT_FAST", "1"),
+                ("VICTORY_INDCLAMP_TARGETED", "1"),
+                ("VICTORY_BUF_BARRIER_TARGETED", "1"),
+                ("VICTORY_CLAMP_FITS", "1"),
+                ("VICTORY_HANG_GUARD", "0"),
+                ("VICTORY_WINDOW_CAP_MB", "512"),
+                ("VICTORY_WINDOW_IDLE_MS", "5000"),
+                ("VICTORY_WINDOW_REUSE", "1"),
+                ("VICTORY_STAGING_LIMITS", "1"),
+                ("VICTORY_TEXTURE_COMPACT", "1"),
+                ("VICTORY_TEX_PACE", "0"),
+                ("VICTORY_L0_MAX_MB", "512"),
+                ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
+                ("VICTORY_CARD_WINDOWS_MB", "1024"),
+            ];
+            for (k, v) in defaults {
+                if std::env::var_os(k).is_none() {
+                    #[allow(unused_unsafe)]
+                    unsafe {
+                        std::env::set_var(k, v);
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -237,10 +316,17 @@ fn main() -> Result<()> {
             strict,
             execute,
             console,
+            preset,
             title_args,
         } => {
+            let effective_console = if let Some(p) = preset {
+                apply_preset(p);
+                Console::SeriesS
+            } else {
+                console
+            };
             victory_hle::runtime::set_title_args(title_args);
-            run::run(&exe, unimplemented, strict, execute, console)
+            run::run(&exe, unimplemented, strict, execute, effective_console)
         }
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),

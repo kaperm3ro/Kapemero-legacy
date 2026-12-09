@@ -4,22 +4,24 @@ Registro tecnico completo da evolucao do projeto na bancada **Intel Core i7-2600
 
 ---
 
-## Linha do Tempo dos Boots
+## Linha do Tempo dos Boots (Boot #1 ao Boot #16)
 
-| Boot | Problema Enfrentado | Solucao Implementada | Resultado Medido |
+| Boot | Gargalo Enfrentado | Solucao Implementada | Resultado Medido |
 | :--- | :--- | :--- | :--- |
-| **Boot #1-#6** | Crash imediato `0xC000001D` (Illegal Instruction) por falta de AVX2/BMI no i7-2600. | Criacao da crate `kapemero-isa` com Layer 1 in-place (66.199 patches), Layer 3 code caves +/-2 GiB W^X e VEH lock-free sem `VirtualQuery`. | `unhandled=0` e 10/10 testes aprovados no silicio Sandy Bridge. |
-| **Boot #7-#9** | Gargalo severo de seek no HDD mecanico e ~230M excecoes em lacos FMA3/libdeflate. | Criacao da crate `kapemero-hdd` (elevador C-LOOK + slab cache 512 KiB + cache persistente BLAKE3 em SSD) + code caves FMA3->AVX1 e fusao `lzcnt + xor 0x1F`. | Leitura efetiva de 211 MB/s no boot quente e 45,1% hit no slab cache. |
-| **Boot #10** | Emulador travando descriptor sync em 87-980 ms/frame (~198M excecoes em `safecopy.rs`) e crash `0xC0000094` no frame 16.981. | Migracao de `victory_safe_merge`, `victory_safe_changed` e `differ` para AVX1 nativo + `VICTORY_TEXTURE_DROP_MIPS=1`. | Loading completo (~22 min), menus/ToS funcionais e diagnostico exato do crash do FSR4 (upscaler 7) em 720p. |
-| **Boot #11** | Falha de largura de operando em `victory_safe_put` (`ymmword` -> `xmmword`) e congelamento de 10 s ao compilar 1.145 pipelines 3D a frio. | Finalizacao do `safecopy` 100% AVX1 (12/12 testes) + troca para `VICTORY_UPSCALER=6` em 1280x720. | Loading caiu 4x (para ~5m30s); venceu o crash `0xC0000094` e entrou na cena 3D (0,1 FPS). |
-| **Boot #12** | Janela congelava por espera de 10.000 ms por pipeline e pressao de RAM nos 16 GB DDR3. | Ajuste de `VICTORY_LASTING_WAIT_MS=250`, 3 pipeline workers, `VICTORY_PIPELINE_BOOK=1`, `VICTORY_WINDOW_CAP_MB=512`, `VICTORY_STAGING_LIMITS=1` e `VICTORY_CARD_BUFFERS_MIN_MB=1`. | **Fechamento do Pilar 3:** 9 minutos estaveis em 3D (0,3-0,7 FPS, 0 stalls, 0 TDR, VRAM 3,7/6,6 GB, 1.711 pipelines mapeados). |
+| **Boot #1-#6** | Crash imediato `0xC000001D` por falta de AVX2/BMI no i7-2600. | Crate `kapemero-isa` com Layer 1 in-place (66k patches), Layer 3 code caves W^X e VEH lock-free. | `unhandled=0` e 10/10 testes aprovados no silicio. |
+| **Boot #7-#9** | Seek severo no HDD mecanico e ~230M excecoes em FMA3/libdeflate. | Crate `kapemero-hdd` (C-LOOK + slab cache 512 KiB + cache BLAKE3 em SSD) + caves FMA3 e fusao `lzcnt+xor 0x1F`. | 211 MB/s no boot quente e 45,1% hit no slab cache. |
+| **Boot #10-#11** | `safecopy.rs` em AVX2 (87-980 ms/frame) e crash `0xC0000094` do FSR4 em 720p. | `safecopy` 100% AVX1 nativo + `VICTORY_UPSCALER=6` em 1280x720. | Loading caiu 4x (5m30s); venceu `0xC0000094` e entrou no 3D (0,1 FPS). |
+| **Boot #12** | Janela congelava por 10 s compilando pipelines a frio e pressao nos 16 GB DDR3. | `VICTORY_LASTING_WAIT_MS=250`, `WINDOW_CAP_MB=512`, `STAGING_LIMITS=1` e `PIPELINE_BOOK=1`. | **Fim do Pilar 3:** 9 min estaveis em 3D (0,3-0,7 FPS, 0 TDR, 1.711 pipelines registrados). |
+| **Boot #13** | 568-846 draws descartados/frame por compilacao ao vivo; imagem borrada (escala 2/3 = 480p). | Pre-aquecimento offline `victory warm --used` (1.708 + 871 = 2.579 pipelines em DxcCache). | 6h39m estaveis em 3D (0 crashes, 0 TDR, 4.580-5.776 draws/frame, `dropped 0`, 0,6 FPS). |
+| **Boot #14** | 1,25M excecoes VEH/s nos 11 top RIPs 3D (vbroadcastss 256b, andn [mem], vpermps, 4B AVX2, vfnmsub) e borrrao 480p. | Mega-Patch ISA v2 (15/15 testes no silicio) + `--preset kapemero-legacy` com `VICTORY_RENDER_SCALE=1.0`. | **Salto de 2x-3x:** 1,0-2,0 FPS estaveis em 720p nativo; 290.284 caves (`remaining_veh=46.544`). |
+| **Boot #15** | Onda 2 de VEH (laÃ§os 4B AVX2 colados, `vpermd`, `vshift ymm, xmm`) e trava global no profiler VEH. | Patch ISA v3 (18/18 testes) com fusao 4B AVX2+AVX2, amostragem 1/64 no `veh.rs` e `CARD_WINDOWS_MB=1024`. | **2,6-2,8 FPS** em 4.200 draws (352-388 ms/frame); 295.958 caves (`remaining_veh=39.675`). |
+| **Boot #16** | F16C (`vcvtph2ps/ps2ph`), FMA3 `[rsp]/[rip]`, AVX2 `[mem]`, 16 min para carregar shaders e overhead do perfil `diag`. | Patch ISA v4 (**22/22 testes**, 0 warnings), `VICTORY_DENORMALS=1`, 4 pipeline workers e compilacao `--release` ThinLTO. | **Marco 4-5 FPS** em cutscene/exterior 3D (218-227 ms) e 2,3-2,9 FPS em interiores de 5.7k draws; **318.521 caves (95,6% nativo, remaining_veh=17.086)**; cache drenado em 40 s. |
 
 ---
 
-## O que esta acontecendo agora (Pilar 4 - Otimizacao 3D)
+## Proximos Alvos (Reta Final do Pilar 4)
 
-Os logs do Boot #12 provaram que a RX 580 2048SP nao e o gargalo (tempo real de GPU entre 35 ms e 42 ms, com ~2,9 GB de VRAM ainda livres). O FPS de 0,3-0,7 e causado por tres frentes que estamos atacando agora:
-
-1. **Tempestade de 1,10 milhao de excecoes VEH/segundo no 3D:** 9 enderecos quentes no codigo 3D (`+0x4e53f94`, laco `+0x54c04b3..+0x54c04ec`, `+0x4e7e46f`, `+0x054be3f`, `+0x550ceb2` e `+0x3e58ca9`) estao consumindo cerca de metade da CPU em trocas de contexto. Proximo passo: baixar esses 9 pontos para code caves no `kapemero-isa`.
-2. **Compilacao de pipelines ao vivo:** 1.169 pipelines 3D compilando durante a cutscene descartavam 568-846 draws/frame. Com os 1.711 pipelines agora registrados pelo Boot #12, estamos rodando pre-aquecimento offline (`victory warm --used`) antes do Boot #13.
-3. **Pressao de RAM nos 16 GB DDR3:** Refinamento do cache de janelas e remocao do overhead do perfil `diag` no Pilar 5.
+1. **Reduzir `copying back` (103,8-185,8 ms/frame):** Principal gargalo remanescente nos interiores pesados de 5.7k draws, custando quase metade do tempo total do frame enquanto a RX 580 gasta 8,3-13,1 ms.
+2. **Alivio nos 16 GB DDR3:** Reduzir os ~7 GB paginados em swap (`proc_priv=19,37 GB`, `ws=12,38 GB`) e os 728 MB retidos em `[3]send`.
+3. **Mitigacao de Iluminacao no-RT (Polaris):** Isolar causa das manchas pretas em pele sob sol direto (testar `HALF_SHADOW=0`, `AMBIENT_FAST=0` e `AMBIENT_FLOOR`) e aquecer os 427 novos pipelines descobertos no prologo.
+4. **Onda Final de VEH (~651k/s):** Rebaixar os 7 novos `top_rips` remanescentes (`0x4F3CAA1`, `0x55285B1/BA` e `0x4F340DC..105`).

@@ -131,9 +131,13 @@ fn record_hot_rip(rip: u64) {
         return;
     }
     start_profiler_thread();
+    static SAMPLE_CTR: AtomicU64 = AtomicU64::new(0);
+    if (SAMPLE_CTR.fetch_add(1, Ordering::Relaxed) & 63) != 0 {
+        return;
+    }
     let map = HOT_RIPS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(mut guard) = map.try_lock() {
-        *guard.entry(rip).or_insert(0) += 1;
+        *guard.entry(rip).or_insert(0) += 64;
     }
 }
 

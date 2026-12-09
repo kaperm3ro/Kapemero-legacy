@@ -278,6 +278,36 @@ pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
                     continue;
                 }
                 stats.silent_trapped += 1;
+            } else if len == 4 && rel + 4 < code.len() && let Some(kind) = codecave::classify_lower_4b(&instr) {
+                let mut peek = Decoder::with_ip(
+                    64,
+                    &code[rel + 4..code.len().min(rel + 19)],
+                    instr.next_ip(),
+                    DecoderOptions::NONE,
+                );
+                let next_i = peek.decode();
+                let nlen = next_i.len();
+                if !next_i.is_invalid()
+                    && 4 + nlen >= 5
+                    && 4 + nlen <= 15
+                    && rel + 4 + nlen <= code.len()
+                    && next_i.flow_control() == iced_x86::FlowControl::Next
+                    && !next_i.is_ip_rel_memory_operand()
+                {
+                    let next_raw = &code[rel + 4..rel + 4 + nlen];
+                    let next_issue = classify_instruction(&next_i);
+                    let ok = next_issue.is_none()
+                        || try_inplace_avx2_to_avx1(&next_i, next_raw).is_some()
+                        || (!matches!(next_issue, Some(SandyBridgeIssue::SilentWrongResult(_)))
+                            && (codecave::classify_lower(&next_i).is_some()
+                                || codecave::classify_lower_4b(&next_i).is_some()));
+                    if ok {
+                        let _ = dec.decode();
+                        pending_fused.push((instr.next_ip(), kind));
+                        continue;
+                    }
+                }
+                stats.remaining_veh += 1;
             } else if matches!(issue, SandyBridgeIssue::SilentWrongResult(_)) {
                 stats.silent_trapped += 1;
             } else {
@@ -338,6 +368,9 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
         len: usize,
         kind: LowerKind,
         silent_orig: Option<(u8, [u8; 15])>,
+        extra_bytes: [u8; 15],
+        extra_len: usize,
+        extra_kind: Option<LowerKind>,
     }
 
     struct PendingFused {
@@ -348,6 +381,10 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
         total_len: usize,
         kind: LowerKind,
         orig_lzcnt: [u8; 15],
+        is_silent: bool,
+        extra_bytes: [u8; 15],
+        extra_len: usize,
+        extra_kind: Option<LowerKind>,
     }
 
     struct SecPlan {
@@ -431,6 +468,9 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                     len,
                     kind,
                     silent_orig,
+                    extra_bytes: [0u8; 15],
+                    extra_len: 0,
+                    extra_kind: None,
                 });
             } else if use_cave && instr.mnemonic() == Mnemonic::Lzcnt && len == 4 && rel + 4 < code.len() {
                 let mut peek = Decoder::with_ip(
@@ -454,6 +494,10 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                         total_len: 4 + next_i.len(),
                         kind,
                         orig_lzcnt,
+                        is_silent: true,
+                        extra_bytes: [0u8; 15],
+                        extra_len: 0,
+                        extra_kind: None,
                     });
                     continue;
                 }
@@ -464,6 +508,62 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                     TrapSite { va: instr.ip(), len: 4, orig },
                 ));
                 stats.silent_trapped += 1;
+            } else if use_cave && len == 4 && rel + 4 < code.len() && let Some(kind) = codecave::classify_lower_4b(&instr) {
+                let mut peek = Decoder::with_ip(
+                    64,
+                    &code[rel + 4..code.len().min(rel + 19)],
+                    instr.next_ip(),
+                    DecoderOptions::NONE,
+                );
+                let next_i = peek.decode();
+                let nlen = next_i.len();
+                if !next_i.is_invalid()
+                    && 4 + nlen >= 5
+                    && 4 + nlen <= 15
+                    && rel + 4 + nlen <= code.len()
+                    && next_i.flow_control() == iced_x86::FlowControl::Next
+                    && !next_i.is_ip_rel_memory_operand()
+                {
+                    let next_raw = &code[rel + 4..rel + 4 + nlen];
+                    let next_issue = classify_instruction(&next_i);
+                    let fused_second = if next_issue.is_none() {
+                        let mut eb = [0u8; 15];
+                        eb[..nlen].copy_from_slice(next_raw);
+                        Some((eb, nlen, None))
+                    } else if let Some((_, rep, rep_len)) = try_inplace_avx2_to_avx1(&next_i, next_raw) {
+                        if rep_len <= 15 {
+                            let mut eb = [0u8; 15];
+                            eb[..rep_len].copy_from_slice(&rep[..rep_len]);
+                            Some((eb, rep_len, None))
+                        } else {
+                            None
+                        }
+                    } else if !matches!(next_issue, Some(SandyBridgeIssue::SilentWrongResult(_))) {
+                        codecave::classify_lower(&next_i)
+                            .or_else(|| codecave::classify_lower_4b(&next_i))
+                            .map(|k2| ([0u8; 15], 0usize, Some(k2)))
+                    } else {
+                        None
+                    };
+                    if let Some((extra_bytes, extra_len, extra_kind)) = fused_second {
+                        let _ = dec.decode();
+                        pending_fused.push(PendingFused {
+                            rel,
+                            va: instr.ip(),
+                            mid_va: instr.next_ip(),
+                            next_va: next_i.next_ip(),
+                            total_len: 4 + nlen,
+                            kind,
+                            orig_lzcnt: [0u8; 15],
+                            is_silent: false,
+                            extra_bytes,
+                            extra_len,
+                            extra_kind,
+                        });
+                        continue;
+                    }
+                }
+                stats.remaining_veh += 1;
             } else if matches!(issue, SandyBridgeIssue::SilentWrongResult(_)) && len >= 2 && len <= 15 {
                 let mut orig = [0u8; 15];
                 orig[..len].copy_from_slice(raw);
@@ -486,7 +586,11 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
             if !branch_targets.contains(&pf.mid_va) {
                 stub_buf.clear();
                 codecave::emit_stub_body(pf.kind, &mut stub_buf);
-                est_cave_bytes += stub_buf.len() + 5;
+                if let Some(k2) = pf.extra_kind {
+                    codecave::emit_stub_body(k2, &mut stub_buf);
+                }
+                est_cave_bytes += stub_buf.len() + pf.extra_len + 5;
+                let silent_orig = if pf.is_silent { Some((4, pf.orig_lzcnt)) } else { None };
                 cave_sites.push(CaveSite {
                     sec_idx,
                     rel: pf.rel,
@@ -494,14 +598,19 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                     next_va: pf.next_va,
                     len: pf.total_len,
                     kind: pf.kind,
-                    silent_orig: Some((4, pf.orig_lzcnt)),
+                    silent_orig,
+                    extra_bytes: pf.extra_bytes,
+                    extra_len: pf.extra_len,
+                    extra_kind: pf.extra_kind,
                 });
-            } else {
+            } else if pf.is_silent {
                 plan.traps.push((
                     pf.rel,
                     TrapSite { va: pf.va, len: 4, orig: pf.orig_lzcnt },
                 ));
                 stats.silent_trapped += 1;
+            } else {
+                stats.remaining_veh += 1;
             }
         }
         plans.push(plan);
@@ -517,6 +626,12 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
             for site in cave_sites {
                 stub_buf.clear();
                 codecave::emit_stub_body(site.kind, &mut stub_buf);
+                if let Some(k2) = site.extra_kind {
+                    codecave::emit_stub_body(k2, &mut stub_buf);
+                }
+                if site.extra_len > 0 {
+                    stub_buf.extend_from_slice(&site.extra_bytes[..site.extra_len]);
+                }
                 let stub_len = stub_buf.len() + 5;
                 let stub_va = (cave_base + cursor) as u64;
                 let jmp_back_va = stub_va + stub_buf.len() as u64;

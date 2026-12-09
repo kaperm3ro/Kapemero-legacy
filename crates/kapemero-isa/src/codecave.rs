@@ -78,6 +78,7 @@ pub enum FmaOp {
     Madd,
     Msub,
     Nmadd,
+    Nmsub,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +102,7 @@ pub enum FmaElem {
 pub enum FmaSrc {
     Reg(u8),
     Mem(MemOp),
+    RipRel(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -108,6 +110,29 @@ pub enum LowerKind {
     // Scalar BMI1 / BMI2 / LZCNT / TZCNT
     Rorx { dst: u8, src: u8, imm: u8, w64: bool },
     Andn { dst: u8, src1: u8, src2: u8, w64: bool },
+    AndnMem { dst: u8, src1: u8, mem: MemOp, w64: bool },
+    Avx2BroadcastReg { kind: u8, dst: u8, src: u8, dst_w256: bool },
+    Avx2PermPs { dst: u8, idx: u8, src: u8 },
+    Avx2ShiftXmm { op: u8, dst: u8, src: u8, cnt: u8 },
+    Avx2BinMem {
+        rule: &'static str,
+        mmmmm: u8,
+        opcode: u8,
+        dst: u8,
+        src1: u8,
+        src2: FmaSrc,
+    },
+    F16cPh2Ps {
+        dst: u8,
+        src: FmaSrc,
+        w256: bool,
+    },
+    F16cPs2Ph {
+        dst: u8,
+        src: u8,
+        w256: bool,
+        imm8: u8,
+    },
     Shift { ext: u8, dst: u8, src: u8, cnt: u8, w64: bool },
     ShiftMem { ext: u8, dst: u8, mem: MemOp, cnt: u8, w64: bool },
     Bextr { dst: u8, src: u8, ctrl: u8, w64: bool },
@@ -165,6 +190,13 @@ impl LowerKind {
         match self {
             LowerKind::Rorx { .. } => "cave:rorx",
             LowerKind::Andn { .. } => "cave:andn",
+            LowerKind::AndnMem { .. } => "cave:andn[m]",
+            LowerKind::Avx2BroadcastReg { .. } => "cave:vbroadcast[r]",
+            LowerKind::Avx2PermPs { .. } => "cave:vpermps/d",
+            LowerKind::Avx2ShiftXmm { .. } => "cave:vshift[xmm]",
+            LowerKind::Avx2BinMem { rule, .. } => rule,
+            LowerKind::F16cPh2Ps { .. } => "cave:vcvtph2ps",
+            LowerKind::F16cPs2Ph { .. } => "cave:vcvtps2ph",
             LowerKind::Shift { ext: 4, .. } => "cave:shlx",
             LowerKind::Shift { ext: 5, .. } => "cave:shrx",
             LowerKind::Shift { .. } => "cave:sarx",
@@ -186,11 +218,13 @@ impl LowerKind {
             LowerKind::Avx2ShiftImm { rule, .. } => rule,
             LowerKind::Fma3 { op, src2, .. } => match (op, src2) {
                 (FmaOp::Madd, FmaSrc::Reg(_)) => "cave:vfmadd[r]",
-                (FmaOp::Madd, FmaSrc::Mem(_)) => "cave:vfmadd[m]",
+                (FmaOp::Madd, FmaSrc::Mem(_) | FmaSrc::RipRel(_)) => "cave:vfmadd[m]",
                 (FmaOp::Msub, FmaSrc::Reg(_)) => "cave:vfmsub[r]",
-                (FmaOp::Msub, FmaSrc::Mem(_)) => "cave:vfmsub[m]",
+                (FmaOp::Msub, FmaSrc::Mem(_) | FmaSrc::RipRel(_)) => "cave:vfmsub[m]",
                 (FmaOp::Nmadd, FmaSrc::Reg(_)) => "cave:vfnmadd[r]",
-                (FmaOp::Nmadd, FmaSrc::Mem(_)) => "cave:vfnmadd[m]",
+                (FmaOp::Nmadd, FmaSrc::Mem(_) | FmaSrc::RipRel(_)) => "cave:vfnmadd[m]",
+                (FmaOp::Nmsub, FmaSrc::Reg(_)) => "cave:vfnmsub[r]",
+                (FmaOp::Nmsub, FmaSrc::Mem(_) | FmaSrc::RipRel(_)) => "cave:vfnmsub[m]",
             },
         }
     }
@@ -247,6 +281,32 @@ fn extract_safe_mem(instr: &Instruction) -> Option<MemOp> {
         disp,
         displ_size: instr.memory_displ_size(),
     })
+}
+
+fn extract_fma_mem(instr: &Instruction, max_stack_adj: i64) -> Option<FmaSrc> {
+    if instr.segment_prefix() != Register::None {
+        return None;
+    }
+    if instr.is_ip_rel_memory_operand() {
+        return Some(FmaSrc::RipRel(instr.ip_rel_memory_address()));
+    }
+    let base = instr.memory_base();
+    let index = instr.memory_index();
+    if base == Register::RSP && index == Register::None {
+        let disp = instr.memory_displacement64() as i64;
+        let adj = disp.checked_add(max_stack_adj)?;
+        if i32::try_from(disp).is_ok() && i32::try_from(adj).is_ok() {
+            return Some(FmaSrc::Mem(MemOp {
+                base: Register::RSP,
+                index: Register::None,
+                scale: 1,
+                disp,
+                displ_size: if (-128..=127).contains(&disp) { 1 } else { 8 },
+            }));
+        }
+        return None;
+    }
+    extract_safe_mem(instr).map(FmaSrc::Mem)
 }
 
 fn mem_to_operand(mem: MemOp) -> MemoryOperand {
@@ -342,10 +402,14 @@ fn try_emit_fma3_body(
         Code::VEX_Vmovss_xmm_xmm_xmm
     };
 
-    let need_t2 = matches!((op, order, src2), (FmaOp::Nmadd, FmaOrder::O213, FmaSrc::Mem(_)));
+    let need_t2 = matches!(
+        (op, order, src2),
+        (FmaOp::Nmadd, FmaOrder::O213, FmaSrc::Mem(_) | FmaSrc::RipRel(_))
+    ) || matches!(op, FmaOp::Nmsub);
+    let stack_adj: i64 = if need_t2 { 64 } else { 32 };
     let s2_avoid = match src2 {
         FmaSrc::Reg(r) => r,
-        FmaSrc::Mem(_) => dst,
+        FmaSrc::Mem(_) | FmaSrc::RipRel(_) => dst,
     };
     let t1 = pick_ymm_scratch(&[dst, src1, s2_avoid]);
     let r_t1 = fma_reg(elem, t1);
@@ -366,12 +430,32 @@ fn try_emit_fma3_body(
         emit_vmovdqu_ymm_rsp(buf, t1, 0, false);
     }
 
+    let rax_mem = mem_to_operand(MemOp {
+        base: Register::RAX,
+        index: Register::None,
+        scale: 1,
+        disp: 0,
+        displ_size: 0,
+    });
     let emit_op3 = |buf: &mut Vec<u8>, code: Code, d: Register, a: Register, b: FmaSrc| -> Option<()> {
-        let insn = match b {
-            FmaSrc::Reg(r) => Instruction::with3(code, d, a, fma_reg(elem, r)).ok()?,
-            FmaSrc::Mem(m) => Instruction::with3(code, d, a, mem_to_operand(m)).ok()?,
-        };
-        encode_iced(buf, insn)
+        match b {
+            FmaSrc::Reg(r) => encode_iced(buf, Instruction::with3(code, d, a, fma_reg(elem, r)).ok()?),
+            FmaSrc::Mem(mut m) => {
+                if m.base == Register::RSP {
+                    m.disp += stack_adj;
+                    m.displ_size = if (-128..=127).contains(&m.disp) { 1 } else { 8 };
+                }
+                encode_iced(buf, Instruction::with3(code, d, a, mem_to_operand(m)).ok()?)
+            }
+            FmaSrc::RipRel(addr) => {
+                emit_push(buf, 0);
+                buf.extend_from_slice(&[0x48, 0xB8]);
+                buf.extend_from_slice(&addr.to_le_bytes());
+                let res = encode_iced(buf, Instruction::with3(code, d, a, rax_mem).ok()?);
+                emit_pop(buf, 0);
+                res
+            }
+        }
     };
 
     match (op, order) {
@@ -416,16 +500,29 @@ fn try_emit_fma3_body(
             encode_iced(buf, Instruction::with3(sub_c, r_dst, r_dst, r_t1).ok()?)?;
         }
         (FmaOp::Nmadd, FmaOrder::O213) => {
+            let ld_code = match elem {
+                FmaElem::Ps128 | FmaElem::Pd128 => Code::VEX_Vmovups_xmm_xmmm128,
+                FmaElem::Ps256 | FmaElem::Pd256 => Code::VEX_Vmovups_ymm_ymmm256,
+                FmaElem::Ss => Code::VEX_Vmovss_xmm_m32,
+                FmaElem::Sd => Code::VEX_Vmovsd_xmm_m64,
+            };
             let r_c = match src2 {
                 FmaSrc::Reg(r) => fma_reg(elem, r),
-                FmaSrc::Mem(m) => {
-                    let ld_code = match elem {
-                        FmaElem::Ps128 | FmaElem::Pd128 => Code::VEX_Vmovups_xmm_xmmm128,
-                        FmaElem::Ps256 | FmaElem::Pd256 => Code::VEX_Vmovups_ymm_ymmm256,
-                        FmaElem::Ss => Code::VEX_Vmovss_xmm_m32,
-                        FmaElem::Sd => Code::VEX_Vmovsd_xmm_m64,
-                    };
+                FmaSrc::Mem(mut m) => {
+                    if m.base == Register::RSP {
+                        m.disp += stack_adj;
+                        m.displ_size = if (-128..=127).contains(&m.disp) { 1 } else { 8 };
+                    }
                     encode_iced(buf, Instruction::with2(ld_code, r_t2, mem_to_operand(m)).ok()?)?;
+                    r_t2
+                }
+                FmaSrc::RipRel(addr) => {
+                    emit_push(buf, 0);
+                    buf.extend_from_slice(&[0x48, 0xB8]);
+                    buf.extend_from_slice(&addr.to_le_bytes());
+                    let res = encode_iced(buf, Instruction::with2(ld_code, r_t2, rax_mem).ok()?);
+                    emit_pop(buf, 0);
+                    res?;
                     r_t2
                 }
             };
@@ -435,6 +532,39 @@ fn try_emit_fma3_body(
                 encode_iced(buf, Instruction::with3(mov_s, r_dst, r_dst, r_t1).ok()?)?;
             } else {
                 encode_iced(buf, Instruction::with3(sub_c, r_dst, r_c, r_t1).ok()?)?;
+            }
+        }
+        (FmaOp::Nmsub, FmaOrder::O132) => {
+            emit_op3(buf, mul_c, r_t1, r_dst, src2)?;
+            encode_iced(buf, Instruction::with3(add_c, r_t1, r_t1, r_s1).ok()?)?;
+            encode_iced(buf, Instruction::with3(Code::VEX_Vxorps_ymm_ymm_ymmm256, YMM[t2 as usize], YMM[t2 as usize], YMM[t2 as usize]).ok()?)?;
+            if scalar {
+                encode_iced(buf, Instruction::with3(sub_c, r_t1, r_t2, r_t1).ok()?)?;
+                encode_iced(buf, Instruction::with3(mov_s, r_dst, r_dst, r_t1).ok()?)?;
+            } else {
+                encode_iced(buf, Instruction::with3(sub_c, r_dst, r_t2, r_t1).ok()?)?;
+            }
+        }
+        (FmaOp::Nmsub, FmaOrder::O213) => {
+            encode_iced(buf, Instruction::with3(mul_c, r_t1, r_dst, r_s1).ok()?)?;
+            emit_op3(buf, add_c, r_t1, r_t1, src2)?;
+            encode_iced(buf, Instruction::with3(Code::VEX_Vxorps_ymm_ymm_ymmm256, YMM[t2 as usize], YMM[t2 as usize], YMM[t2 as usize]).ok()?)?;
+            if scalar {
+                encode_iced(buf, Instruction::with3(sub_c, r_t1, r_t2, r_t1).ok()?)?;
+                encode_iced(buf, Instruction::with3(mov_s, r_dst, r_dst, r_t1).ok()?)?;
+            } else {
+                encode_iced(buf, Instruction::with3(sub_c, r_dst, r_t2, r_t1).ok()?)?;
+            }
+        }
+        (FmaOp::Nmsub, FmaOrder::O231) => {
+            emit_op3(buf, mul_c, r_t1, r_s1, src2)?;
+            encode_iced(buf, Instruction::with3(add_c, r_t1, r_t1, r_dst).ok()?)?;
+            encode_iced(buf, Instruction::with3(Code::VEX_Vxorps_ymm_ymm_ymmm256, YMM[t2 as usize], YMM[t2 as usize], YMM[t2 as usize]).ok()?)?;
+            if scalar {
+                encode_iced(buf, Instruction::with3(sub_c, r_t1, r_t2, r_t1).ok()?)?;
+                encode_iced(buf, Instruction::with3(mov_s, r_dst, r_dst, r_t1).ok()?)?;
+            } else {
+                encode_iced(buf, Instruction::with3(sub_c, r_dst, r_t2, r_t1).ok()?)?;
             }
         }
     }
@@ -488,6 +618,18 @@ fn classify_fma3(instr: &Instruction) -> Option<LowerKind> {
         Mnemonic::Vfnmadd132sd => (FmaOp::Nmadd, FmaOrder::O132, true, true),
         Mnemonic::Vfnmadd213sd => (FmaOp::Nmadd, FmaOrder::O213, true, true),
         Mnemonic::Vfnmadd231sd => (FmaOp::Nmadd, FmaOrder::O231, true, true),
+        Mnemonic::Vfnmsub132ps => (FmaOp::Nmsub, FmaOrder::O132, false, false),
+        Mnemonic::Vfnmsub213ps => (FmaOp::Nmsub, FmaOrder::O213, false, false),
+        Mnemonic::Vfnmsub231ps => (FmaOp::Nmsub, FmaOrder::O231, false, false),
+        Mnemonic::Vfnmsub132pd => (FmaOp::Nmsub, FmaOrder::O132, true, false),
+        Mnemonic::Vfnmsub213pd => (FmaOp::Nmsub, FmaOrder::O213, true, false),
+        Mnemonic::Vfnmsub231pd => (FmaOp::Nmsub, FmaOrder::O231, true, false),
+        Mnemonic::Vfnmsub132ss => (FmaOp::Nmsub, FmaOrder::O132, false, true),
+        Mnemonic::Vfnmsub213ss => (FmaOp::Nmsub, FmaOrder::O213, false, true),
+        Mnemonic::Vfnmsub231ss => (FmaOp::Nmsub, FmaOrder::O231, false, true),
+        Mnemonic::Vfnmsub132sd => (FmaOp::Nmsub, FmaOrder::O132, true, true),
+        Mnemonic::Vfnmsub213sd => (FmaOp::Nmsub, FmaOrder::O213, true, true),
+        Mnemonic::Vfnmsub231sd => (FmaOp::Nmsub, FmaOrder::O231, true, true),
         _ => return None,
     };
 
@@ -517,7 +659,7 @@ fn classify_fma3(instr: &Instruction) -> Option<LowerKind> {
             }
             FmaSrc::Reg(r2)
         }
-        OpKind::Memory => FmaSrc::Mem(extract_safe_mem(instr)?),
+        OpKind::Memory => extract_fma_mem(instr, 64)?,
         _ => return None,
     };
 
@@ -633,6 +775,86 @@ fn avx2_lane_binary_spec(m: Mnemonic) -> Option<(&'static str, u8, u8)> {
     })
 }
 
+fn avx2_lane_binary_spec_ext(m: Mnemonic) -> Option<(&'static str, u8, u8)> {
+    if let Some(s) = avx2_lane_binary_spec(m) {
+        return Some(s);
+    }
+    Some(match m {
+        Mnemonic::Vpunpcklbw => ("cave:vpunpcklbw", 1, 0x60),
+        Mnemonic::Vpunpcklwd => ("cave:vpunpcklwd", 1, 0x61),
+        Mnemonic::Vpunpckldq => ("cave:vpunpckldq", 1, 0x62),
+        Mnemonic::Vpacksswb => ("cave:vpacksswb", 1, 0x63),
+        Mnemonic::Vpackuswb => ("cave:vpackuswb", 1, 0x67),
+        Mnemonic::Vpunpckhbw => ("cave:vpunpckhbw", 1, 0x68),
+        Mnemonic::Vpunpckhwd => ("cave:vpunpckhwd", 1, 0x69),
+        Mnemonic::Vpunpckhdq => ("cave:vpunpckhdq", 1, 0x6A),
+        Mnemonic::Vpackssdw => ("cave:vpackssdw", 1, 0x6B),
+        Mnemonic::Vpunpcklqdq => ("cave:vpunpcklqdq", 1, 0x6C),
+        Mnemonic::Vpunpckhqdq => ("cave:vpunpckhqdq", 1, 0x6D),
+        Mnemonic::Vpmullw => ("cave:vpmullw", 1, 0xD5),
+        Mnemonic::Vpminub => ("cave:vpminub", 1, 0xDA),
+        Mnemonic::Vpmaxub => ("cave:vpmaxub", 1, 0xDE),
+        Mnemonic::Vpavgb => ("cave:vpavgb", 1, 0xE0),
+        Mnemonic::Vpavgw => ("cave:vpavgw", 1, 0xE3),
+        Mnemonic::Vpmulhuw => ("cave:vpmulhuw", 1, 0xE4),
+        Mnemonic::Vpmulhw => ("cave:vpmulhw", 1, 0xE5),
+        Mnemonic::Vpminsw => ("cave:vpminsw", 1, 0xEA),
+        Mnemonic::Vpmaxsw => ("cave:vpmaxsw", 1, 0xEE),
+        Mnemonic::Vpmuludq => ("cave:vpmuludq", 1, 0xF4),
+        Mnemonic::Vpmaddwd => ("cave:vpmaddwd", 1, 0xF5),
+        Mnemonic::Vpsadbw => ("cave:vpsadbw", 1, 0xF6),
+        Mnemonic::Vpshufb => ("cave:vpshufb", 2, 0x00),
+        Mnemonic::Vphaddw => ("cave:vphaddw", 2, 0x01),
+        Mnemonic::Vphaddd => ("cave:vphaddd", 2, 0x02),
+        Mnemonic::Vphaddsw => ("cave:vphaddsw", 2, 0x03),
+        Mnemonic::Vpmaddubsw => ("cave:vpmaddubsw", 2, 0x04),
+        Mnemonic::Vphsubw => ("cave:vphsubw", 2, 0x05),
+        Mnemonic::Vphsubd => ("cave:vphsubd", 2, 0x06),
+        Mnemonic::Vphsubsw => ("cave:vphsubsw", 2, 0x07),
+        Mnemonic::Vpsignb => ("cave:vpsignb", 2, 0x08),
+        Mnemonic::Vpsignw => ("cave:vpsignw", 2, 0x09),
+        Mnemonic::Vpsignd => ("cave:vpsignd", 2, 0x0A),
+        Mnemonic::Vpmulhrsw => ("cave:vpmulhrsw", 2, 0x0B),
+        Mnemonic::Vpmuldq => ("cave:vpmuldq", 2, 0x28),
+        Mnemonic::Vpcmpeqq => ("cave:vpcmpeqq", 2, 0x29),
+        Mnemonic::Vpackusdw => ("cave:vpackusdw", 2, 0x2B),
+        Mnemonic::Vpcmpgtq => ("cave:vpcmpgtq", 2, 0x37),
+        Mnemonic::Vpminsb => ("cave:vpminsb", 2, 0x38),
+        Mnemonic::Vpminsd => ("cave:vpminsd", 2, 0x39),
+        Mnemonic::Vpminuw => ("cave:vpminuw", 2, 0x3A),
+        Mnemonic::Vpminud => ("cave:vpminud", 2, 0x3B),
+        Mnemonic::Vpmaxsb => ("cave:vpmaxsb", 2, 0x3C),
+        Mnemonic::Vpmaxsd => ("cave:vpmaxsd", 2, 0x3D),
+        Mnemonic::Vpmaxuw => ("cave:vpmaxuw", 2, 0x3E),
+        Mnemonic::Vpmaxud => ("cave:vpmaxud", 2, 0x3F),
+        Mnemonic::Vpmulld => ("cave:vpmulld", 2, 0x40),
+        _ => return None,
+    })
+}
+
+/// Classifies 4-byte 256-bit AVX2 instructions eligible for branch-safe 2-insn fusion.
+pub fn classify_lower_4b(instr: &Instruction) -> Option<LowerKind> {
+    if instr.len() != 4
+        || instr.op0_kind() != OpKind::Register
+        || instr.op1_kind() != OpKind::Register
+        || instr.op2_kind() != OpKind::Register
+    {
+        return None;
+    }
+    let dst = ymm_num(instr.op0_register())?;
+    let src1 = ymm_num(instr.op1_register())?;
+    let src2 = ymm_num(instr.op2_register())?;
+    let (rule, mmmmm, opcode) = avx2_lane_binary_spec_ext(instr.mnemonic())?;
+    Some(LowerKind::Avx2Bin {
+        rule,
+        mmmmm,
+        opcode,
+        dst,
+        src1,
+        src2,
+    })
+}
+
 /// Classifies whether `instr` can be safely lowered to a Layer 3 code-cave stub.
 pub fn classify_lower(instr: &Instruction) -> Option<LowerKind> {
     if instr.len() < 5 {
@@ -665,19 +887,151 @@ pub fn classify_lower(instr: &Instruction) -> Option<LowerKind> {
             });
         }
         Mnemonic::Andn => {
-            if instr.op0_kind() != OpKind::Register
-                || instr.op1_kind() != OpKind::Register
-                || instr.op2_kind() != OpKind::Register
-            {
+            if instr.op0_kind() != OpKind::Register || instr.op1_kind() != OpKind::Register {
                 return None;
             }
             let (dst, w64) = gpr_info(instr.op0_register())?;
             let (src1, w1) = gpr_info(instr.op1_register())?;
-            let (src2, w2) = gpr_info(instr.op2_register())?;
-            if w64 != w1 || w64 != w2 {
+            if w64 != w1 {
                 return None;
             }
-            return Some(LowerKind::Andn { dst, src1, src2, w64 });
+            match instr.op2_kind() {
+                OpKind::Register => {
+                    let (src2, w2) = gpr_info(instr.op2_register())?;
+                    if w64 != w2 {
+                        return None;
+                    }
+                    return Some(LowerKind::Andn { dst, src1, src2, w64 });
+                }
+                OpKind::Memory => {
+                    let mem = extract_safe_mem(instr)?;
+                    try_encode_load_mem(0, mem, w64)?;
+                    return Some(LowerKind::AndnMem { dst, src1, mem, w64 });
+                }
+                _ => return None,
+            }
+        }
+        Mnemonic::Vbroadcastss
+        | Mnemonic::Vbroadcastsd
+        | Mnemonic::Vpbroadcastb
+        | Mnemonic::Vpbroadcastw
+        | Mnemonic::Vpbroadcastd
+        | Mnemonic::Vpbroadcastq => {
+            if instr.op0_kind() == OpKind::Register && instr.op1_kind() == OpKind::Register {
+                let (dst, dst_sz) = vec_num_size(instr.op0_register())?;
+                let (src, src_sz) = vec_num_size(instr.op1_register())?;
+                if src_sz != 16 || (dst_sz != 16 && dst_sz != 32) {
+                    return None;
+                }
+                let kind = match m {
+                    Mnemonic::Vpbroadcastb => 1,
+                    Mnemonic::Vpbroadcastw => 2,
+                    Mnemonic::Vbroadcastss | Mnemonic::Vpbroadcastd => 4,
+                    Mnemonic::Vbroadcastsd | Mnemonic::Vpbroadcastq => 8,
+                    _ => return None,
+                };
+                return Some(LowerKind::Avx2BroadcastReg {
+                    kind,
+                    dst,
+                    src,
+                    dst_w256: dst_sz == 32,
+                });
+            }
+        }
+        Mnemonic::Vcvtph2ps => {
+            if instr.op0_kind() == OpKind::Register {
+                let (dst, dst_sz) = vec_num_size(instr.op0_register())?;
+                if dst_sz == 16 || dst_sz == 32 {
+                    let src = match instr.op1_kind() {
+                        OpKind::Register => {
+                            let (r, sz) = vec_num_size(instr.op1_register())?;
+                            if sz != 16 {
+                                return None;
+                            }
+                            FmaSrc::Reg(r)
+                        }
+                        OpKind::Memory => {
+                            if instr.segment_prefix() != Register::None {
+                                return None;
+                            }
+                            if instr.is_ip_rel_memory_operand() {
+                                FmaSrc::RipRel(instr.ip_rel_memory_address())
+                            } else {
+                                let m = extract_safe_mem(instr)?;
+                                if m.base == Register::RBP || m.index == Register::RBP {
+                                    return None;
+                                }
+                                FmaSrc::Mem(m)
+                            }
+                        }
+                        _ => return None,
+                    };
+                    return Some(LowerKind::F16cPh2Ps {
+                        dst,
+                        src,
+                        w256: dst_sz == 32,
+                    });
+                }
+            }
+        }
+        Mnemonic::Vcvtps2ph => {
+            if instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Register
+                && instr.op2_kind() == OpKind::Immediate8
+            {
+                let (dst, dst_sz) = vec_num_size(instr.op0_register())?;
+                let (src, src_sz) = vec_num_size(instr.op1_register())?;
+                if dst_sz == 16 && (src_sz == 16 || src_sz == 32) {
+                    return Some(LowerKind::F16cPs2Ph {
+                        dst,
+                        src,
+                        w256: src_sz == 32,
+                        imm8: instr.immediate8(),
+                    });
+                }
+            }
+        }
+        Mnemonic::Vpermps | Mnemonic::Vpermd => {
+            if instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Register
+                && instr.op2_kind() == OpKind::Register
+            {
+                let dst = ymm_num(instr.op0_register())?;
+                let idx = ymm_num(instr.op1_register())?;
+                let src = ymm_num(instr.op2_register())?;
+                return Some(LowerKind::Avx2PermPs { dst, idx, src });
+            }
+        }
+        Mnemonic::Vpsrlw
+        | Mnemonic::Vpsrld
+        | Mnemonic::Vpsrlq
+        | Mnemonic::Vpsraw
+        | Mnemonic::Vpsrad
+        | Mnemonic::Vpsllw
+        | Mnemonic::Vpslld
+        | Mnemonic::Vpsllq => {
+            if instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Register
+                && instr.op2_kind() == OpKind::Register
+            {
+                if let (Some(dst), Some(src), Some((cnt, 16))) = (
+                    ymm_num(instr.op0_register()),
+                    ymm_num(instr.op1_register()),
+                    vec_num_size(instr.op2_register()),
+                ) {
+                    let op = match m {
+                        Mnemonic::Vpsrlw => 0,
+                        Mnemonic::Vpsrld => 1,
+                        Mnemonic::Vpsrlq => 2,
+                        Mnemonic::Vpsraw => 3,
+                        Mnemonic::Vpsrad => 4,
+                        Mnemonic::Vpsllw => 5,
+                        Mnemonic::Vpslld => 6,
+                        _ => 7,
+                    };
+                    return Some(LowerKind::Avx2ShiftXmm { op, dst, src, cnt });
+                }
+            }
         }
         Mnemonic::Shlx | Mnemonic::Shrx | Mnemonic::Sarx => {
             if instr.op0_kind() != OpKind::Register || instr.op2_kind() != OpKind::Register {
@@ -768,7 +1122,47 @@ pub fn classify_lower(instr: &Instruction) -> Option<LowerKind> {
                 _ => unreachable!(),
             });
         }
-        _ => {}
+        _ => {
+            if instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Register
+                && instr.op2_kind() == OpKind::Register
+            {
+                if let (Some((rule, mmmmm, opcode)), Some(dst), Some(src1), Some(src2)) = (
+                    avx2_lane_binary_spec_ext(m),
+                    ymm_num(instr.op0_register()),
+                    ymm_num(instr.op1_register()),
+                    ymm_num(instr.op2_register()),
+                ) {
+                    return Some(LowerKind::Avx2Bin {
+                        rule,
+                        mmmmm,
+                        opcode,
+                        dst,
+                        src1,
+                        src2,
+                    });
+                }
+            } else if instr.op0_kind() == OpKind::Register
+                && instr.op1_kind() == OpKind::Register
+                && instr.op2_kind() == OpKind::Memory
+            {
+                if let (Some((rule, mmmmm, opcode)), Some(dst), Some(src1), Some(src2)) = (
+                    avx2_lane_binary_spec_ext(m),
+                    ymm_num(instr.op0_register()),
+                    ymm_num(instr.op1_register()),
+                    extract_fma_mem(instr, 32),
+                ) {
+                    return Some(LowerKind::Avx2BinMem {
+                        rule,
+                        mmmmm,
+                        opcode,
+                        dst,
+                        src1,
+                        src2,
+                    });
+                }
+            }
+        }
     }
 
     if matches!(m, Mnemonic::Vpermq | Mnemonic::Vpermpd)
@@ -1095,6 +1489,111 @@ pub fn encode_jmp_rel32(from_va: u64, to_va: u64) -> Option<[u8; 5]> {
     Some([0xE9, a, b, c, d])
 }
 
+#[inline(always)]
+fn f16_to_f32_bits(h: u16) -> u32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1F) as u32;
+    let mant = (h & 0x03FF) as u32;
+    if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let shift = mant.leading_zeros() - 21;
+            let norm_mant = (mant << shift) & 0x03FF;
+            let f_exp = (113 - shift) << 23;
+            sign | f_exp | (norm_mant << 13)
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            sign | 0x7F80_0000
+        } else {
+            sign | 0x7FC0_0000 | (mant << 13)
+        }
+    } else {
+        sign | ((exp + 112) << 23) | (mant << 13)
+    }
+}
+
+#[inline(always)]
+fn f32_to_f16_bits(bits: u32, rm: u8) -> u16 {
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF) as i32;
+    let mant = bits & 0x007F_FFFF;
+    if exp == 255 {
+        return if mant == 0 {
+            sign | 0x7C00
+        } else {
+            sign | 0x7E00 | ((mant >> 13) as u16)
+        };
+    }
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        return match rm {
+            0 => sign | 0x7C00,
+            1 => if sign != 0 { 0xFC00 } else { 0x7BFF },
+            2 => if sign == 0 { 0x7C00 } else { 0xFBFF },
+            _ => sign | 0x7BFF,
+        };
+    }
+    if unbiased >= -14 {
+        let h_exp = ((unbiased + 15) as u16) << 10;
+        let h_mant = (mant >> 13) as u16;
+        let rem = mant & 0x1FFF;
+        let inc = match rm {
+            0 => rem > 0x1000 || (rem == 0x1000 && (h_mant & 1) != 0),
+            1 => sign != 0 && rem != 0,
+            2 => sign == 0 && rem != 0,
+            _ => false,
+        };
+        return (sign | h_exp | h_mant).wrapping_add(inc as u16);
+    }
+    if exp == 0 && mant == 0 {
+        return sign;
+    }
+    let full_mant = 0x0080_0000u32 | mant;
+    let shift = (-1 - unbiased) as u32;
+    let (h_mant, rem_nz, halfway, above) = if shift >= 25 {
+        (0u16, full_mant != 0, false, false)
+    } else {
+        let hm = (full_mant >> shift) as u16;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        (hm, rem != 0, rem == half, rem > half)
+    };
+    let inc = match rm {
+        0 => above || (halfway && (h_mant & 1) != 0),
+        1 => sign != 0 && rem_nz,
+        2 => sign == 0 && rem_nz,
+        _ => false,
+    };
+    sign | h_mant.wrapping_add(inc as u16)
+}
+
+unsafe extern "win64" fn kapemero_f16c_ph2ps(src: *const u16, dst: *mut u32, count: usize, _imm: u32) {
+    for i in 0..count {
+        let h = unsafe { *src.add(i) };
+        unsafe { *dst.add(i) = f16_to_f32_bits(h); }
+    }
+}
+
+unsafe extern "win64" fn kapemero_f16c_ps2ph(src: *const u32, dst: *mut u16, count: usize, imm8: u32) {
+    let rm = if (imm8 & 4) != 0 {
+        {
+            let mut mxcsr: u32 = 0;
+            unsafe {
+                std::arch::asm!("stmxcsr [{}]", in(reg) &mut mxcsr, options(nostack, preserves_flags));
+            }
+            ((mxcsr >> 13) & 3) as u8
+        }
+    } else {
+        (imm8 & 3) as u8
+    };
+    for i in 0..count {
+        let f = unsafe { *src.add(i) };
+        unsafe { *dst.add(i) = f32_to_f16_bits(f, rm); }
+    }
+}
+
 pub fn emit_stub_body(kind: LowerKind, buf: &mut Vec<u8>) {
     match kind {
         LowerKind::Rorx { dst, src, imm, w64 } => {
@@ -1121,6 +1620,377 @@ pub fn emit_stub_body(kind: LowerKind, buf: &mut Vec<u8>) {
                 emit_alu_rr(buf, 0x21, dst, tmp, w64);
                 emit_pop(buf, tmp);
             }
+        }
+
+        LowerKind::AndnMem { dst, src1, mem, w64 } => {
+            let mut avoid = vec![dst, src1];
+            if let Some((b, _)) = gpr_info(mem.base) {
+                avoid.push(b);
+            }
+            if let Some((ix, _)) = gpr_info(mem.index) {
+                avoid.push(ix);
+            }
+            let tmp = pick_scratch(&avoid);
+            emit_push(buf, tmp);
+            emit_load_mem(buf, tmp, mem, w64);
+            if dst != src1 {
+                emit_mov(buf, dst, src1, w64);
+            }
+            emit_unary(buf, 0xF7, 2, dst, w64);
+            emit_alu_rr(buf, 0x21, dst, tmp, w64);
+            emit_pop(buf, tmp);
+        }
+
+        LowerKind::Avx2BroadcastReg { kind, dst, src, dst_w256 } => {
+            const XMM_R: [Register; 16] = [
+                Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3,
+                Register::XMM4, Register::XMM5, Register::XMM6, Register::XMM7,
+                Register::XMM8, Register::XMM9, Register::XMM10, Register::XMM11,
+                Register::XMM12, Register::XMM13, Register::XMM14, Register::XMM15,
+            ];
+            let xd = XMM_R[dst as usize];
+            let xs = XMM_R[src as usize];
+            let yd = YMM[dst as usize];
+            match kind {
+                1 => {
+                    let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpunpcklbw_xmm_xmm_xmmm128, xd, xs, xs).unwrap());
+                    let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpunpcklwd_xmm_xmm_xmmm128, xd, xd, xd).unwrap());
+                    let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpshufd_xmm_xmmm128_imm8, xd, xd, 0u32).unwrap());
+                }
+                2 => {
+                    let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpunpcklwd_xmm_xmm_xmmm128, xd, xs, xs).unwrap());
+                    let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpshufd_xmm_xmmm128_imm8, xd, xd, 0u32).unwrap());
+                }
+                4 => {
+                    let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpshufd_xmm_xmmm128_imm8, xd, xs, 0u32).unwrap());
+                }
+                8 => {
+                    let _ = encode_iced(buf, Instruction::with2(Code::VEX_Vmovddup_xmm_xmmm64, xd, xs).unwrap());
+                }
+                _ => {}
+            }
+            if dst_w256 {
+                let _ = encode_iced(buf, Instruction::with4(Code::VEX_Vinsertf128_ymm_ymm_xmmm128_imm8, yd, yd, xd, 1u32).unwrap());
+            }
+        }
+
+        LowerKind::Avx2PermPs { dst, idx, src } => {
+            const XMM_R: [Register; 16] = [
+                Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3,
+                Register::XMM4, Register::XMM5, Register::XMM6, Register::XMM7,
+                Register::XMM8, Register::XMM9, Register::XMM10, Register::XMM11,
+                Register::XMM12, Register::XMM13, Register::XMM14, Register::XMM15,
+            ];
+            let t_lo = pick_ymm_scratch(&[dst, idx, src]);
+            let t_hi = pick_ymm_scratch(&[dst, idx, src, t_lo]);
+            let t_mk = pick_ymm_scratch(&[dst, idx, src, t_lo, t_hi]);
+
+            emit_lea_rsp(buf, -96);
+            emit_vmovdqu_ymm_rsp(buf, t_lo, 0, false);
+            emit_vmovdqu_ymm_rsp(buf, t_hi, 32, false);
+            emit_vmovdqu_ymm_rsp(buf, t_mk, 64, false);
+
+            let y_dst = YMM[dst as usize];
+            let y_idx = YMM[idx as usize];
+            let y_src = YMM[src as usize];
+            let y_lo  = YMM[t_lo as usize];
+            let y_hi  = YMM[t_hi as usize];
+            let y_mk  = YMM[t_mk as usize];
+            let x_idx = XMM_R[idx as usize];
+            let x_hi  = XMM_R[t_hi as usize];
+            let x_mk  = XMM_R[t_mk as usize];
+
+            // 1. Build sign-bit blend mask (bit 2 of each dword in idx -> bit 31) in y_mk
+            //    Compute high lane in x_hi first, then low lane in x_mk, then insert high lane into y_mk.
+            let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vextractf128_xmmm128_ymm_imm8, x_hi, y_idx, 1u32).unwrap());
+            let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpslld_xmm_xmm_imm8, x_hi, x_hi, 29u32).unwrap());
+            let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpslld_xmm_xmm_imm8, x_mk, x_idx, 29u32).unwrap());
+            let _ = encode_iced(buf, Instruction::with4(Code::VEX_Vinsertf128_ymm_ymm_xmmm128_imm8, y_mk, y_mk, x_hi, 1u32).unwrap());
+
+            // 2. Broadcast low and high 128-bit lanes of src into t_lo and t_hi
+            let _ = encode_iced(buf, Instruction::with4(Code::VEX_Vperm2f128_ymm_ymm_ymmm256_imm8, y_lo, y_src, y_src, 0x00u32).unwrap());
+            let _ = encode_iced(buf, Instruction::with4(Code::VEX_Vperm2f128_ymm_ymm_ymmm256_imm8, y_hi, y_src, y_src, 0x11u32).unwrap());
+
+            // 3. Intra-lane variable shuffle (AVX1 native vpermilps)
+            let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpermilps_ymm_ymm_ymmm256, y_lo, y_lo, y_idx).unwrap());
+            let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vpermilps_ymm_ymm_ymmm256, y_hi, y_hi, y_idx).unwrap());
+
+            // 4. Blend t_lo (bit 2 == 0) and t_hi (bit 2 == 1)
+            let _ = encode_iced(buf, Instruction::with4(Code::VEX_Vblendvps_ymm_ymm_ymmm256_ymm, y_dst, y_lo, y_hi, y_mk).unwrap());
+
+            emit_vmovdqu_ymm_rsp(buf, t_lo, 0, true);
+            emit_vmovdqu_ymm_rsp(buf, t_hi, 32, true);
+            emit_vmovdqu_ymm_rsp(buf, t_mk, 64, true);
+            emit_lea_rsp(buf, 96);
+        }
+
+        LowerKind::Avx2ShiftXmm { op, dst, src, cnt } => {
+            const XMM_R: [Register; 16] = [
+                Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3,
+                Register::XMM4, Register::XMM5, Register::XMM6, Register::XMM7,
+                Register::XMM8, Register::XMM9, Register::XMM10, Register::XMM11,
+                Register::XMM12, Register::XMM13, Register::XMM14, Register::XMM15,
+            ];
+            let code = match op {
+                0 => Code::VEX_Vpsrlw_xmm_xmm_xmmm128,
+                1 => Code::VEX_Vpsrld_xmm_xmm_xmmm128,
+                2 => Code::VEX_Vpsrlq_xmm_xmm_xmmm128,
+                3 => Code::VEX_Vpsraw_xmm_xmm_xmmm128,
+                4 => Code::VEX_Vpsrad_xmm_xmm_xmmm128,
+                5 => Code::VEX_Vpsllw_xmm_xmm_xmmm128,
+                6 => Code::VEX_Vpslld_xmm_xmm_xmmm128,
+                _ => Code::VEX_Vpsllq_xmm_xmm_xmmm128,
+            };
+            let t_hi = pick_ymm_scratch(&[dst, src, cnt]);
+            let t_lo = pick_ymm_scratch(&[dst, src, cnt, t_hi]);
+            emit_lea_rsp(buf, -64);
+            emit_vmovdqu_ymm_rsp(buf, t_hi, 0, false);
+            emit_vmovdqu_ymm_rsp(buf, t_lo, 32, false);
+
+            let y_dst = YMM[dst as usize];
+            let y_src = YMM[src as usize];
+            let x_src = XMM_R[src as usize];
+            let x_cnt = XMM_R[cnt as usize];
+            let x_hi  = XMM_R[t_hi as usize];
+            let x_lo  = XMM_R[t_lo as usize];
+            let y_lo  = YMM[t_lo as usize];
+
+            let _ = encode_iced(buf, Instruction::with3(Code::VEX_Vextractf128_xmmm128_ymm_imm8, x_hi, y_src, 1u32).unwrap());
+            let _ = encode_iced(buf, Instruction::with3(code, x_hi, x_hi, x_cnt).unwrap());
+            let _ = encode_iced(buf, Instruction::with3(code, x_lo, x_src, x_cnt).unwrap());
+            let _ = encode_iced(buf, Instruction::with4(Code::VEX_Vinsertf128_ymm_ymm_xmmm128_imm8, y_dst, y_lo, x_hi, 1u32).unwrap());
+
+            emit_vmovdqu_ymm_rsp(buf, t_hi, 0, true);
+            emit_vmovdqu_ymm_rsp(buf, t_lo, 32, true);
+            emit_lea_rsp(buf, 64);
+        }
+
+        LowerKind::Avx2BinMem {
+            rule,
+            mmmmm,
+            opcode,
+            dst,
+            src1,
+            src2,
+        } => {
+            let t_mem = pick_ymm_scratch(&[dst, src1]);
+            emit_lea_rsp(buf, -32);
+            emit_vmovdqu_ymm_rsp(buf, t_mem, 0, false);
+
+            let y_mem = YMM[t_mem as usize];
+            match src2 {
+                FmaSrc::Mem(mut m) => {
+                    if m.base == Register::RSP {
+                        m.disp += 32;
+                        m.displ_size = if (-128..=127).contains(&m.disp) { 1 } else { 8 };
+                    }
+                    let _ = encode_iced(
+                        buf,
+                        Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, y_mem, mem_to_operand(m)).unwrap(),
+                    );
+                }
+                FmaSrc::RipRel(addr) => {
+                    let rax_mem = mem_to_operand(MemOp {
+                        base: Register::RAX,
+                        index: Register::None,
+                        scale: 1,
+                        disp: 0,
+                        displ_size: 0,
+                    });
+                    emit_push(buf, 0);
+                    buf.extend_from_slice(&[0x48, 0xB8]);
+                    buf.extend_from_slice(&addr.to_le_bytes());
+                    let _ = encode_iced(
+                        buf,
+                        Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, y_mem, rax_mem).unwrap(),
+                    );
+                    emit_pop(buf, 0);
+                }
+                FmaSrc::Reg(_) => {}
+            }
+
+            emit_stub_body(
+                LowerKind::Avx2Bin {
+                    rule,
+                    mmmmm,
+                    opcode,
+                    dst,
+                    src1,
+                    src2: t_mem,
+                },
+                buf,
+            );
+
+            emit_vmovdqu_ymm_rsp(buf, t_mem, 0, true);
+            emit_lea_rsp(buf, 32);
+        }
+
+        LowerKind::F16cPh2Ps { dst, src, w256 } => {
+            const XMM_R: [Register; 16] = [
+                Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3,
+                Register::XMM4, Register::XMM5, Register::XMM6, Register::XMM7,
+                Register::XMM8, Register::XMM9, Register::XMM10, Register::XMM11,
+                Register::XMM12, Register::XMM13, Register::XMM14, Register::XMM15,
+            ];
+            let rsp_slot = |off: i64| {
+                mem_to_operand(MemOp {
+                    base: Register::RSP,
+                    index: Register::None,
+                    scale: 1,
+                    disp: off,
+                    displ_size: if (-128..=127).contains(&off) { 1 } else { 8 },
+                })
+            };
+            buf.push(0x9C); // pushfq
+            for r in [0u8, 1, 2, 8, 9, 10, 11, 5] {
+                emit_push(buf, r);
+            }
+            buf.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            buf.extend_from_slice(&[0x48, 0x83, 0xE4, 0xE0]); // and rsp, -32
+            buf.extend_from_slice(&[0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00]); // sub rsp, 608
+
+            for i in 0..16usize {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, rsp_slot(96 + (i as i64) * 32), YMM[i]).unwrap(),
+                );
+            }
+
+            match src {
+                FmaSrc::Reg(s) => {
+                    let _ = encode_iced(
+                        buf,
+                        Instruction::with2(Code::VEX_Vmovups_xmmm128_xmm, rsp_slot(32), XMM_R[s as usize]).unwrap(),
+                    );
+                }
+                FmaSrc::Mem(m) => {
+                    let ld = if w256 { Code::VEX_Vmovups_xmm_xmmm128 } else { Code::VEX_Vmovsd_xmm_m64 };
+                    let _ = encode_iced(buf, Instruction::with2(ld, Register::XMM0, mem_to_operand(m)).unwrap());
+                    let _ = encode_iced(buf, Instruction::with2(Code::VEX_Vmovups_xmmm128_xmm, rsp_slot(32), Register::XMM0).unwrap());
+                }
+                FmaSrc::RipRel(addr) => {
+                    let rax_mem = mem_to_operand(MemOp {
+                        base: Register::RAX,
+                        index: Register::None,
+                        scale: 1,
+                        disp: 0,
+                        displ_size: 0,
+                    });
+                    buf.extend_from_slice(&[0x48, 0xB8]);
+                    buf.extend_from_slice(&addr.to_le_bytes());
+                    let ld = if w256 { Code::VEX_Vmovups_xmm_xmmm128 } else { Code::VEX_Vmovsd_xmm_m64 };
+                    let _ = encode_iced(buf, Instruction::with2(ld, Register::XMM0, rax_mem).unwrap());
+                    let _ = encode_iced(buf, Instruction::with2(Code::VEX_Vmovups_xmmm128_xmm, rsp_slot(32), Register::XMM0).unwrap());
+                }
+            }
+
+            let count: u32 = if w256 { 8 } else { 4 };
+            buf.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x20]); // lea rcx, [rsp+32]
+            buf.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, 0x40]); // lea rdx, [rsp+64]
+            buf.extend_from_slice(&[0x41, 0xB8]);
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&[0x41, 0xB9, 0x00, 0x00, 0x00, 0x00]); // mov r9d, 0
+            let fn_addr = kapemero_f16c_ph2ps as *const () as usize as u64;
+            buf.extend_from_slice(&[0x48, 0xB8]);
+            buf.extend_from_slice(&fn_addr.to_le_bytes());
+            buf.extend_from_slice(&[0xFF, 0xD0]); // call rax
+
+            for i in 0..16usize {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, YMM[i], rsp_slot(96 + (i as i64) * 32)).unwrap(),
+                );
+            }
+            if w256 {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, YMM[dst as usize], rsp_slot(64)).unwrap(),
+                );
+            } else {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovups_xmm_xmmm128, XMM_R[dst as usize], rsp_slot(64)).unwrap(),
+                );
+            }
+
+            buf.extend_from_slice(&[0x48, 0x89, 0xEC]); // mov rsp, rbp
+            for r in [5u8, 11, 10, 9, 8, 2, 1, 0] {
+                emit_pop(buf, r);
+            }
+            buf.push(0x9D); // popfq
+        }
+
+        LowerKind::F16cPs2Ph { dst, src, w256, imm8 } => {
+            const XMM_R: [Register; 16] = [
+                Register::XMM0, Register::XMM1, Register::XMM2, Register::XMM3,
+                Register::XMM4, Register::XMM5, Register::XMM6, Register::XMM7,
+                Register::XMM8, Register::XMM9, Register::XMM10, Register::XMM11,
+                Register::XMM12, Register::XMM13, Register::XMM14, Register::XMM15,
+            ];
+            let rsp_slot = |off: i64| {
+                mem_to_operand(MemOp {
+                    base: Register::RSP,
+                    index: Register::None,
+                    scale: 1,
+                    disp: off,
+                    displ_size: if (-128..=127).contains(&off) { 1 } else { 8 },
+                })
+            };
+            buf.push(0x9C); // pushfq
+            for r in [0u8, 1, 2, 8, 9, 10, 11, 5] {
+                emit_push(buf, r);
+            }
+            buf.extend_from_slice(&[0x48, 0x89, 0xE5]); // mov rbp, rsp
+            buf.extend_from_slice(&[0x48, 0x83, 0xE4, 0xE0]); // and rsp, -32
+            buf.extend_from_slice(&[0x48, 0x81, 0xEC, 0x60, 0x02, 0x00, 0x00]); // sub rsp, 608
+
+            for i in 0..16usize {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, rsp_slot(96 + (i as i64) * 32), YMM[i]).unwrap(),
+                );
+            }
+            let _ = encode_iced(
+                buf,
+                Instruction::with2(Code::VEX_Vmovups_ymmm256_ymm, rsp_slot(32), YMM[src as usize]).unwrap(),
+            );
+
+            let count: u32 = if w256 { 8 } else { 4 };
+            let imm_u32: u32 = imm8 as u32;
+            buf.extend_from_slice(&[0x48, 0x8D, 0x4C, 0x24, 0x20]); // lea rcx, [rsp+32]
+            buf.extend_from_slice(&[0x48, 0x8D, 0x54, 0x24, 0x40]); // lea rdx, [rsp+64]
+            buf.extend_from_slice(&[0x41, 0xB8]);
+            buf.extend_from_slice(&count.to_le_bytes());
+            buf.extend_from_slice(&[0x41, 0xB9]);
+            buf.extend_from_slice(&imm_u32.to_le_bytes());
+            let fn_addr = kapemero_f16c_ps2ph as *const () as usize as u64;
+            buf.extend_from_slice(&[0x48, 0xB8]);
+            buf.extend_from_slice(&fn_addr.to_le_bytes());
+            buf.extend_from_slice(&[0xFF, 0xD0]); // call rax
+
+            for i in 0..16usize {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovups_ymm_ymmm256, YMM[i], rsp_slot(96 + (i as i64) * 32)).unwrap(),
+                );
+            }
+            if w256 {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovups_xmm_xmmm128, XMM_R[dst as usize], rsp_slot(64)).unwrap(),
+                );
+            } else {
+                let _ = encode_iced(
+                    buf,
+                    Instruction::with2(Code::VEX_Vmovsd_xmm_m64, XMM_R[dst as usize], rsp_slot(64)).unwrap(),
+                );
+            }
+
+            buf.extend_from_slice(&[0x48, 0x89, 0xEC]); // mov rsp, rbp
+            for r in [5u8, 11, 10, 9, 8, 2, 1, 0] {
+                emit_pop(buf, r);
+            }
+            buf.push(0x9D); // popfq
         }
 
         LowerKind::Shift { ext, dst, src, cnt, w64 } => {
@@ -2177,5 +3047,302 @@ mod tests {
                 verify_avx_mem_against_emulator(raw, init_ymm, fl, rcx_ptr, &mut smem);
             }
         }
+    }
+}
+#[cfg(test)]
+mod pilar4_cave_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    fn make_stub(bytes: &[u8]) -> Vec<u8> {
+        let mut dec = iced_x86::Decoder::with_ip(64, bytes, 0x140001000, iced_x86::DecoderOptions::NONE);
+        let insn = dec.decode();
+        let kind = classify_lower(&insn).expect("must classify instruction");
+        let mut out = Vec::new();
+        emit_stub_body(kind, &mut out);
+        out
+    }
+
+    unsafe fn alloc_rwx(code: &[u8]) -> *mut std::ffi::c_void {
+        unsafe {
+            let ptr = VirtualAlloc(std::ptr::null(), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+            assert!(!ptr.is_null(), "VirtualAlloc failed");
+            std::ptr::copy_nonoverlapping(code.as_ptr(), ptr as *mut u8, code.len());
+            ptr
+        }
+    }
+
+    #[test]
+    fn test_pilar4_andn_mem() {
+        // andn rax, rcx, [rdx] => C4 E2 F0 F2 02
+        let mut code = make_stub(&[0xC4, 0xE2, 0xF0, 0xF2, 0x02]);
+        code.push(0xC3); // ret
+        let val: u64 = 0xF0F0_AA55_1234_5678;
+        let mask: u64 = 0x0F0F_FFFF_0000_FFFF;
+        let res = unsafe {
+            let ptr = alloc_rwx(&code);
+            let f: extern "win64" fn(u64, *const u64) -> u64 = std::mem::transmute(ptr);
+            let r = f(mask, &val as *const u64);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            r
+        };
+        assert_eq!(res, (!mask) & val);
+    }
+
+    #[test]
+    fn test_pilar4_vbroadcastss_ymm() {
+        // vbroadcastss ymm0, xmm1 => C4 E2 7D 18 C1
+        let stub = make_stub(&[0xC4, 0xE2, 0x7D, 0x18, 0xC1]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xFA, 0x7E, 0x0A]); // vmovq xmm1, [rdx]
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xFC, 0x11, 0x01, 0xC5, 0xF8, 0x77, 0xC3]); // vmovups [rcx], ymm0; vzeroupper; ret
+        let src = [3.5f32, 1.0, 2.0, 4.0];
+        let mut out = [0.0f32; 8];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut f32, *const f32) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), src.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [3.5f32; 8]);
+    }
+
+    #[test]
+    fn test_pilar4_vpbroadcastb_xmm() {
+        // vpbroadcastb xmm0, xmm1 => C4 E2 79 78 C1
+        let stub = make_stub(&[0xC4, 0xE2, 0x79, 0x78, 0xC1]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xFA, 0x7E, 0x0A]); // vmovq xmm1, [rdx]
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xFA, 0x7F, 0x01, 0xC3]); // vmovdqu [rcx], xmm0; ret
+        let src: [u8; 8] = [0xAB, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let mut out = [0u8; 16];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut u8, *const u8) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), src.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [0xABu8; 16]);
+    }
+
+    #[test]
+    fn test_pilar4_vpermps_ymm() {
+        // vpermps ymm0, ymm1, ymm2 => C4 E2 75 16 C2
+        let stub = make_stub(&[0xC4, 0xE2, 0x75, 0x16, 0xC2]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xFC, 0x10, 0x0A]); // vmovups ymm1, [rdx] (idx)
+        full.extend_from_slice(&[0xC4, 0xC1, 0x7C, 0x10, 0x10]); // vmovups ymm2, [r8] (src)
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xFC, 0x11, 0x01, 0xC5, 0xF8, 0x77, 0xC3]); // vmovups [rcx], ymm0; vzeroupper; ret
+        let idx: [u32; 8] = [7, 0, 5, 2, 6, 1, 4, 3];
+        let src: [f32; 8] = [10.0, 20.0, 30.0, 40.0, 50.0, 60.0, 70.0, 80.0];
+        let mut out = [0.0f32; 8];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut f32, *const u32, *const f32) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), idx.as_ptr(), src.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [80.0, 10.0, 60.0, 30.0, 70.0, 20.0, 50.0, 40.0]);
+    }
+
+    #[test]
+    fn test_pilar4_vfnmsub132ps() {
+        // vfnmsub132ps xmm0, xmm1, xmm2 => C4 E2 71 9E C2  (xmm0 = -(xmm0 * xmm2) - xmm1)
+        let stub = make_stub(&[0xC4, 0xE2, 0x71, 0x9E, 0xC2]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xF8, 0x10, 0x02]); // vmovups xmm0, [rdx]
+        full.extend_from_slice(&[0xC4, 0xC1, 0x78, 0x10, 0x08]); // vmovups xmm1, [r8]
+        full.extend_from_slice(&[0xC4, 0xC1, 0x78, 0x10, 0x11]); // vmovups xmm2, [r9]
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xF8, 0x11, 0x01, 0xC3]); // vmovups [rcx], xmm0; ret
+        let a = [2.0f32, 3.0, 4.0, 5.0];
+        let b = [1.0f32, 2.0, 3.0, 4.0];
+        let c = [3.0f32, 4.0, 5.0, 6.0];
+        let mut out = [0.0f32; 4];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut f32, *const f32, *const f32, *const f32) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [-7.0, -14.0, -23.0, -34.0]);
+    }
+
+    #[test]
+    fn test_pilar4_vpermd_ymm() {
+        // vpermd ymm0, ymm1, ymm2 => C4 E2 75 36 C2
+        let stub = make_stub(&[0xC4, 0xE2, 0x75, 0x36, 0xC2]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xFC, 0x10, 0x0A]); // vmovups ymm1, [rdx] (idx)
+        full.extend_from_slice(&[0xC4, 0xC1, 0x7C, 0x10, 0x10]); // vmovups ymm2, [r8] (src)
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xFC, 0x11, 0x01, 0xC5, 0xF8, 0x77, 0xC3]);
+        let idx: [u32; 8] = [5, 2, 7, 0, 3, 6, 1, 4];
+        let src: [u32; 8] = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let mut out = [0u32; 8];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut u32, *const u32, *const u32) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), idx.as_ptr(), src.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [0x66, 0x33, 0x88, 0x11, 0x44, 0x77, 0x22, 0x55]);
+    }
+
+    #[test]
+    fn test_pilar4_vpsrld_ymm_xmm_alias() {
+        // vpsrld ymm0, ymm1, xmm0 => C4 E1 75 D2 C0 (tests dst == cnt aliasing like 0x4F3CABC)
+        let stub = make_stub(&[0xC4, 0xE1, 0x75, 0xD2, 0xC0]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xFC, 0x10, 0x0A]); // vmovups ymm1, [rdx] (src)
+        full.extend_from_slice(&[0xC4, 0xC1, 0xFA, 0x7E, 0x00]); // vmovq xmm0, [r8] (cnt)
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xFC, 0x11, 0x01, 0xC5, 0xF8, 0x77, 0xC3]);
+        let src: [u32; 8] = [0x100, 0x200, 0x400, 0x800, 0x1000, 0x2000, 0x4000, 0x8000];
+        let cnt: [u64; 2] = [4, 0];
+        let mut out = [0u32; 8];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut u32, *const u32, *const u64) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), src.as_ptr(), cnt.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [0x10, 0x20, 0x40, 0x80, 0x100, 0x200, 0x400, 0x800]);
+    }
+
+    #[test]
+    fn test_pilar4_4b_loop_a_vpaddb_vpunpckhwd() {
+        // Exact 4-byte instructions from Loop A (0x4FC7B85 / 0x4FC7B9B / 0x4FC7B9F)
+        for raw in [
+            [0xC5u8, 0x45, 0xFC, 0xD4], // vpaddb ymm10, ymm7, ymm4
+            [0xC5u8, 0x45, 0x69, 0xC7], // vpunpckhwd ymm8, ymm7, ymm7
+            [0xC5u8, 0xC5, 0x61, 0xFF], // vpunpcklwd ymm7, ymm7, ymm7
+        ] {
+            let mut dec = iced_x86::Decoder::with_ip(64, &raw, 0x140001000, iced_x86::DecoderOptions::NONE);
+            let insn = dec.decode();
+            assert!(classify_lower_4b(&insn).is_some(), "must classify 4B AVX2");
+        }
+        // Execute vpunpckhwd ymm0, ymm1, ymm2 (C5 F5 69 C2) on Sandy Bridge
+        let mut dec = iced_x86::Decoder::with_ip(64, &[0xC5, 0xF5, 0x69, 0xC2], 0x140001000, iced_x86::DecoderOptions::NONE);
+        let kind = classify_lower_4b(&dec.decode()).unwrap();
+        let mut stub = Vec::new();
+        emit_stub_body(kind, &mut stub);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xFC, 0x10, 0x0A]); // vmovups ymm1, [rdx]
+        full.extend_from_slice(&[0xC4, 0xC1, 0x7C, 0x10, 0x10]); // vmovups ymm2, [r8]
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xFC, 0x11, 0x01, 0xC5, 0xF8, 0x77, 0xC3]);
+        let a: [u16; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 11, 12, 13, 14, 15, 16, 17, 18];
+        let b: [u16; 16] = [21, 22, 23, 24, 25, 26, 27, 28, 31, 32, 33, 34, 35, 36, 37, 38];
+        let mut out = [0u16; 16];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut u16, *const u16, *const u16) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [5, 25, 6, 26, 7, 27, 8, 28, 15, 35, 16, 36, 17, 37, 18, 38]);
+    }
+
+    #[test]
+    fn test_pilar4_v4_fma3_rsp_mem() {
+        // vfmadd231ps xmm0, xmm1, [rsp+0x20] => C4 E2 71 B8 44 24 20
+        let stub = make_stub(&[0xC4, 0xE2, 0x71, 0xB8, 0x44, 0x24, 0x20]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0x48, 0x83, 0xEC, 0x38]); // sub rsp, 0x38
+        full.extend_from_slice(&[0xC5, 0xF8, 0x10, 0x02]); // vmovups xmm0, [rdx] (acc)
+        full.extend_from_slice(&[0xC4, 0xC1, 0x78, 0x10, 0x08]); // vmovups xmm1, [r8] (mulA)
+        full.extend_from_slice(&[0xC4, 0xC1, 0x78, 0x10, 0x11]); // vmovups xmm2, [r9] (mulB)
+        full.extend_from_slice(&[0xC5, 0xF8, 0x11, 0x54, 0x24, 0x20]); // vmovups [rsp+0x20], xmm2
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xF8, 0x11, 0x01]); // vmovups [rcx], xmm0
+        full.extend_from_slice(&[0x48, 0x83, 0xC4, 0x38, 0xC3]); // add rsp, 0x38; ret
+        let a = [1.0f32, 2.0, 3.0, 4.0];
+        let b = [10.0f32, 20.0, 30.0, 40.0];
+        let c = [2.0f32, 3.0, 4.0, 5.0];
+        let mut out = [0.0f32; 4];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut f32, *const f32, *const f32, *const f32) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), a.as_ptr(), b.as_ptr(), c.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [21.0, 62.0, 123.0, 204.0]);
+    }
+
+    #[test]
+    fn test_pilar4_v4_fma3_rip_rel() {
+        let const_val: f32 = 5.0;
+        let const_va = &const_val as *const f32 as u64;
+        // Build vfmadd213ss xmm0, xmm1, [rip+0] decoded at ip = const_va - 9 so target == const_va
+        let raw = [0xC4u8, 0xE2, 0x71, 0xA9, 0x05, 0x00, 0x00, 0x00, 0x00];
+        let mut dec = iced_x86::Decoder::with_ip(64, &raw, const_va - 9, iced_x86::DecoderOptions::NONE);
+        let insn = dec.decode();
+        let kind = classify_lower(&insn).expect("must classify RIP-rel FMA3");
+        let mut stub = Vec::new();
+        emit_stub_body(kind, &mut stub);
+
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xF8, 0x10, 0x02]); // vmovups xmm0, [rdx]
+        full.extend_from_slice(&[0xC4, 0xC1, 0x78, 0x10, 0x08]); // vmovups xmm1, [r8]
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xF8, 0x11, 0x01, 0xC3]); // vmovups [rcx], xmm0; ret
+        let a = [3.0f32, 9.0, 8.0, 7.0];
+        let b = [4.0f32, 0.0, 0.0, 0.0];
+        let mut out = [0.0f32; 4];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut f32, *const f32, *const f32) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [17.0, 9.0, 8.0, 7.0]);
+    }
+
+    #[test]
+    fn test_pilar4_v4_vpaddq_ymm_mem() {
+        // vpaddq ymm0, ymm0, [r8] => C4 C1 7D D4 00 (same class as 0x5442139)
+        let stub = make_stub(&[0xC4, 0xC1, 0x7D, 0xD4, 0x00]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xFC, 0x10, 0x02]); // vmovups ymm0, [rdx]
+        full.extend_from_slice(&stub);
+        full.extend_from_slice(&[0xC5, 0xFC, 0x11, 0x01, 0xC5, 0xF8, 0x77, 0xC3]);
+        let a: [u64; 4] = [10, 200, 3000, 0xFFFF_FFFF];
+        let b: [u64; 4] = [5, 7, 9, 2];
+        let mut out = [0u64; 4];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut u64, *const u64, *const u64) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), a.as_ptr(), b.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [15, 207, 3009, 0x1_0000_0001]);
+    }
+
+    #[test]
+    fn test_pilar4_v4_f16c_ps2ph_and_ph2ps() {
+        // vcvtps2ph xmm0, xmm1, 3 (trunc) => C4 E3 79 1D C8 03
+        // vcvtph2ps xmm0, xmm0            => C4 E2 79 13 C0
+        let stub_to_h = make_stub(&[0xC4, 0xE3, 0x79, 0x1D, 0xC8, 0x03]);
+        let stub_to_f = make_stub(&[0xC4, 0xE2, 0x79, 0x13, 0xC0]);
+        let mut full = Vec::new();
+        full.extend_from_slice(&[0xC5, 0xF8, 0x10, 0x0A]); // vmovups xmm1, [rdx]
+        full.extend_from_slice(&stub_to_h);
+        full.extend_from_slice(&stub_to_f);
+        full.extend_from_slice(&[0xC5, 0xF8, 0x11, 0x01, 0xC3]); // vmovups [rcx], xmm0; ret
+        let inp = [1.5f32, -2.25, 0.0, 65504.0];
+        let mut out = [0.0f32; 4];
+        unsafe {
+            let ptr = alloc_rwx(&full);
+            let f: extern "win64" fn(*mut f32, *const f32) = std::mem::transmute(ptr);
+            f(out.as_mut_ptr(), inp.as_ptr());
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+        assert_eq!(out, [1.5f32, -2.25, 0.0, 65504.0]);
     }
 }
