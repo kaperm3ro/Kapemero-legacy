@@ -470,6 +470,12 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+        // Kapemero-legacy: handle Sandy Bridge ISA emulation BEFORE console_insn
+        // so console_insn's 8-slot VirtualQuery cache never thrashes on BMI/AVX2/FMA loops.
+        // SAFETY: the system passes valid exception pointers.
+        if unsafe { kapemero_isa::veh::emulate_exception(info) } {
+            return -1; // EXCEPTION_CONTINUE_EXECUTION
+        }
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -478,10 +484,6 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     // SAFETY: the system passes valid exception pointers.
     if unsafe { emulate_amd_only(info) } {
-        return -1; // EXCEPTION_CONTINUE_EXECUTION
-    }
-    // SAFETY: the system passes valid exception pointers.
-    if unsafe { kapemero_isa::veh::emulate_exception(info) } {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     // SAFETY: as above.

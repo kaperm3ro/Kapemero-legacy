@@ -1,6 +1,7 @@
 //! Kapemero-legacy: x86-64-v3 (Zen 2) compatibility layer for Intel Sandy Bridge
 //! and other AVX1/SSE4.2 CPUs without AVX2, FMA3, BMI1/2, F16C, ADX, or MOVBE.
 
+pub mod codecave;
 pub mod emu;
 pub mod patcher;
 #[cfg(windows)]
@@ -48,6 +49,24 @@ pub struct IsaCensus {
     pub silent_tzcnt: u64,
     pub by_feature: BTreeMap<String, u64>,
     pub by_mnemonic: BTreeMap<String, u64>,
+}
+
+/// Returns `true` for AMD/Xbox console-only instructions handled by
+/// `victory-loader::console_insn` and `emulate_amd_only`.
+#[inline]
+pub fn is_console_only(m: Mnemonic) -> bool {
+    matches!(
+        m,
+        Mnemonic::Clzero
+            | Mnemonic::Clwb
+            | Mnemonic::Monitorx
+            | Mnemonic::Mwaitx
+            | Mnemonic::Rdpru
+            | Mnemonic::Extrq
+            | Mnemonic::Insertq
+            | Mnemonic::Movntss
+            | Mnemonic::Movntsd
+    )
 }
 
 fn read_u16(data: &[u8], off: usize) -> Result<u16> {

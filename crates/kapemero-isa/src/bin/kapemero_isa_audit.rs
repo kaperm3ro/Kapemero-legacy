@@ -74,8 +74,14 @@ fn main() -> Result<()> {
     if sim {
         let stats = simulate_pe_rewrite(&bytes)?;
         println!("Layer 1 in-place (0 ns)    : {}", stats.in_place_rewritten);
-        println!("Silent traps (UD2)         : {}", stats.silent_trapped);
-        println!("Remaining for VEH / JIT    : {}", stats.remaining_veh);
+        println!("Layer 3 code cave (~2 ns)  : {} ({} KiB)", stats.cave_lowered, stats.cave_bytes / 1024);
+        println!("Remaining silent traps UD2 : {}", stats.silent_trapped);
+        println!("Remaining for VEH          : {}", stats.remaining_veh);
+        let mut rules: Vec<_> = stats.by_rule.iter().collect();
+        rules.sort_by(|a, b| b.1.cmp(a.1));
+        for (rule, count) in rules {
+            println!("  {rule:<38} : {count}");
+        }
     }
     if cov {
         run_coverage(&bytes)?;

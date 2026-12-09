@@ -1,6 +1,6 @@
 [package]
 name = "kapemero-isa"
-description = "Kapemero-legacy: x86-64-v3 to Sandy Bridge (AVX1/SSE4.2) static rewriter, silent-bug trap table, and XSTATE VEH emulator."
+description = "Kapemero-legacy: x86-64-v3 to Sandy Bridge (AVX1/SSE4.2) static in-place rewriter, Layer 3 near code-cave BMI/LZCNT/TZCNT compiler, UD2 trap table, and lock-free XSTATE VEH emulator."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -19,6 +19,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 

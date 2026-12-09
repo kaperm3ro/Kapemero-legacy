@@ -1,13 +1,14 @@
-//! Windows VEH bridge with full `XSTATE_AVX` (YMM0..YMM15) support, silent-trap
-//! dispatch (`UD2` -> `LZCNT`/`TZCNT`), cross-page instruction fetch, and atomic
-//! hot-spot profiling.
+//! Lock-free Windows VEH bridge with full `XSTATE_AVX` (YMM0..YMM15) support,
+//! zero-VirtualQuery mapped-code fetch, silent-trap dispatch (`UD2` -> `LZCNT`/`TZCNT`),
+//! clean console-only passthrough, and 5-second hot-spot profiling.
 
 use crate::emu::{CpuState, LiveMemory, emulate};
 use crate::patcher::lookup_trap;
+use crate::{classify_instruction, is_console_only};
 use core::ffi::c_void;
 use iced_x86::{Decoder, DecoderOptions};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_POINTERS, M128A};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
@@ -19,6 +20,37 @@ const EXCEPTION_ILLEGAL_INSTRUCTION: i32 = 0xC000_001D_u32 as i32;
 const CONTEXT_XSTATE: u32 = 0x0010_0040;
 const XSTATE_AVX: u32 = 2;
 const XSTATE_MASK_AVX: u64 = 1u64 << XSTATE_AVX;
+
+// Lock-free table of mapped executable ranges (eliminates VirtualQuery in VEH hot path).
+const MAX_CODE_REGIONS: usize = 64;
+static CODE_REGION_STARTS: [AtomicU64; MAX_CODE_REGIONS] = [const { AtomicU64::new(0) }; MAX_CODE_REGIONS];
+static CODE_REGION_ENDS: [AtomicU64; MAX_CODE_REGIONS] = [const { AtomicU64::new(0) }; MAX_CODE_REGIONS];
+static CODE_REGION_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers a committed executable range `[start, end)` for zero-syscall VEH fetch.
+pub fn register_code_region(start: u64, end: u64) {
+    if end <= start {
+        return;
+    }
+    let idx = CODE_REGION_COUNT.fetch_add(1, Ordering::AcqRel);
+    if idx < MAX_CODE_REGIONS {
+        CODE_REGION_STARTS[idx].store(start, Ordering::Release);
+        CODE_REGION_ENDS[idx].store(end, Ordering::Release);
+    }
+}
+
+#[inline]
+fn known_readable_len(rip: u64) -> Option<usize> {
+    let count = CODE_REGION_COUNT.load(Ordering::Acquire).min(MAX_CODE_REGIONS);
+    for i in 0..count {
+        let start = CODE_REGION_STARTS[i].load(Ordering::Acquire);
+        let end = CODE_REGION_ENDS[i].load(Ordering::Acquire);
+        if rip >= start && rip < end {
+            return Some((end - rip).min(15) as usize);
+        }
+    }
+    None
+}
 
 type LocateXStateFeatureFn = unsafe extern "system" fn(*mut CONTEXT, u32, *mut u32) -> *mut c_void;
 type GetXStateFeaturesMaskFn = unsafe extern "system" fn(*mut CONTEXT, *mut u64) -> i32;
@@ -53,7 +85,6 @@ fn xstate_api() -> &'static XStateApi {
 static EMULATED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static TRAPPED_SILENT_TOTAL: AtomicU64 = AtomicU64::new(0);
 static UNHANDLED_TOTAL: AtomicU64 = AtomicU64::new(0);
-
 static HOT_RIPS: OnceLock<Mutex<HashMap<u64, u64>>> = OnceLock::new();
 
 pub fn stats_snapshot() -> (u64, u64, u64) {
@@ -113,9 +144,6 @@ fn profile_enabled() -> bool {
     })
 }
 
-/// Returns whether the Sandy Bridge software bridge is enabled.
-/// Auto-enabled when the host CPU lacks AVX2 and `VICTORY_SKIP_CPU_CHECK=1`,
-/// or explicitly controlled with `VICTORY_SANDYBRIDGE_BRIDGE=1` / `0`.
 pub fn bridge_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -130,36 +158,41 @@ pub fn bridge_enabled() -> bool {
     })
 }
 
-/// Safely fetches up to 15 instruction bytes starting at `rip`, verifying the
-/// next 4 KiB page via `VirtualQuery` whenever an instruction crosses a page boundary.
+/// Fetches up to 15 instruction bytes starting at `rip` with ZERO syscalls for
+/// all registered PE code sections, falling back to `VirtualQuery` only on
+/// unknown cross-page addresses.
 unsafe fn fetch_instruction_bytes(rip: u64) -> ([u8; 15], usize) {
-    let addr = rip as usize;
-    let room = 0x1000 - (addr & 0xFFF);
-    let n = if room >= 15 {
-        15
+    let n = if let Some(known) = known_readable_len(rip) {
+        known
     } else {
-        let next_page = (addr & !0xFFF).wrapping_add(0x1000);
-        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe {
-            VirtualQuery(
-                next_page as *const c_void,
-                &mut mbi,
-                std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
-            )
-        };
-        if ok != 0
-            && mbi.State == MEM_COMMIT
-            && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
-        {
+        let addr = rip as usize;
+        let room = 0x1000 - (addr & 0xFFF);
+        if room >= 15 {
             15
         } else {
-            room
+            let next_page = (addr & !0xFFF).wrapping_add(0x1000);
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                VirtualQuery(
+                    next_page as *const c_void,
+                    &mut mbi,
+                    std::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+                )
+            };
+            if ok != 0
+                && mbi.State == MEM_COMMIT
+                && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0
+            {
+                15
+            } else {
+                room
+            }
         }
     };
     let mut buf = [0u8; 15];
-    // SAFETY: faulting page is readable and any cross-page bytes were verified committed & readable.
+    // SAFETY: faulting bytes are readable in registered code section or verified page.
     unsafe {
-        std::ptr::copy_nonoverlapping(addr as *const u8, buf.as_mut_ptr(), n);
+        std::ptr::copy_nonoverlapping(rip as *const u8, buf.as_mut_ptr(), n);
     }
     (buf, n)
 }
@@ -277,10 +310,11 @@ unsafe fn store_cpu_state(ctx: *mut CONTEXT, st: &CpuState, avx_active: bool, ma
     }
 }
 
-/// Entry point called from `victory-loader`'s VEH handler on `EXCEPTION_ILLEGAL_INSTRUCTION`.
+/// Primary VEH entry point on Sandy Bridge. Runs BEFORE `console_insn::emulate`
+/// so its 8-slot `VirtualQuery` cache never thrashes on AVX2/FMA/BMI loops.
 ///
 /// # Safety
-/// `info` must be a valid `EXCEPTION_POINTERS` passed by the Windows exception dispatcher.
+/// `info` must be a valid `EXCEPTION_POINTERS` passed by Windows.
 pub unsafe fn emulate_exception(info: *mut EXCEPTION_POINTERS) -> bool {
     if !bridge_enabled() {
         return false;
@@ -301,12 +335,12 @@ pub unsafe fn emulate_exception(info: *mut EXCEPTION_POINTERS) -> bool {
     let mut dec = Decoder::with_ip(64, &code_buf[..code_len], rip, DecoderOptions::NONE);
     let instr = dec.decode();
     if instr.is_invalid() {
-        let hex: Vec<String> = code_buf[..code_len].iter().map(|b| format!("{b:02x}")).collect();
-        tracing::warn!(
-            rip = format_args!("{rip:#x}"),
-            bytes = %hex.join(" "),
-            "kapemero-isa: failed to decode faulting instruction"
-        );
+        return false;
+    }
+
+    // Clean passthrough for console-only ops (CLZERO/CLWB/SSE4a/MWAITX/RDPRU)
+    // and real UD2 / concurrently-patched instructions handled by console_insn.
+    if !is_silent_trap && (is_console_only(instr.mnemonic()) || classify_instruction(&instr).is_none()) {
         return false;
     }
 

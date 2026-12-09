@@ -341,6 +341,12 @@ pub fn run(
         return Ok(());
     }
     victory_loader::report_crashes();
+    #[cfg(windows)]
+    {
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the main image stays mapped for the process lifetime and no title thread has started.
+        unsafe { victory_loader::watchdog::apply_asked(image.base(), size) };
+    }
     victory_loader::set_before_thread_shutdown(victory_hle::known_pipelines::flush);
     victory_loader::log_crashes_to(temp.with_file_name("crashes.log"));
     victory_hle::runtime::use_console_timers();

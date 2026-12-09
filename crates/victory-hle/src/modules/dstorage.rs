@@ -149,7 +149,7 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let files = Files::new(file, Io::chosen());
+    let files = Files::new(file, Io::chosen(), &kept);
     let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { files });
     if stream_log::on() {
         stream_log::line(format_args!("F\t{:x}\t{kept}", file as usize));
@@ -318,6 +318,8 @@ struct Files {
     first: std::fs::File,
     others: Box<[OnceLock<Option<std::fs::File>>]>,
     io: Io,
+    cache_id: u64,
+    is_hdd: bool,
 }
 
 fn worker_count() -> usize {
@@ -337,23 +339,39 @@ fn worker_count() -> usize {
 }
 
 impl Files {
-    fn new(first: std::fs::File, io: Io) -> Files {
+    fn new(first: std::fs::File, io: Io, name: &str) -> Files {
         let workers = worker_count();
         let others = match io {
             Io::One => 0,
             Io::Overlapped => 1,
             Io::Handles | Io::Direct => workers,
         };
-        Files { first, others: (0..others).map(|_| OnceLock::new()).collect(), io }
+        let cache_id = kapemero_hdd::probe::file_cache_id(&first, name);
+        let is_hdd = kapemero_hdd::hdd_lock::is_file_hdd(&first);
+        if is_hdd {
+            static LOGGED: AtomicBool = AtomicBool::new(false);
+            if !LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::info!(
+                    file = name,
+                    "kapemero-hdd: rotational HDD detected; enabling serialized platter reads, 512 KiB singleflight slabs, and C-LOOK elevator"
+                );
+            }
+        }
+        Files {
+            first,
+            others: (0..others).map(|_| OnceLock::new()).collect(),
+            io,
+            cache_id,
+            is_hdd,
+        }
     }
 
     #[cfg(test)]
     fn open_for_test(path: &str, io: Io) -> Files {
-        Files::new(std::fs::File::open(path).unwrap(), io)
+        Files::new(std::fs::File::open(path).unwrap(), io, path)
     }
 
-    /// Reads at `offset`; as [`FileExt::seek_read`].
-    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+    fn raw_read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
         use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_NO_BUFFERING, FILE_FLAG_OVERLAPPED};
         let flags = match self.io {
             Io::One | Io::Handles => 0,
@@ -372,6 +390,40 @@ impl Files {
         };
         io_stats::note(start, read.as_ref().map_or(0, |n| *n), self.io);
         read
+    }
+
+    fn read_full_or_eof(&self, mut buf: &mut [u8], mut offset: u64) -> std::io::Result<usize> {
+        let mut total = 0;
+        while !buf.is_empty() {
+            let n = self.raw_read_at(buf, offset)?;
+            if n == 0 {
+                break;
+            }
+            total += n;
+            offset += n as u64;
+            buf = &mut buf[n..];
+        }
+        Ok(total)
+    }
+
+    /// Reads at `offset`; routes rotational HDD handles through the 512 KiB
+    /// singleflight slab cache and platter serializer while keeping SSDs lock-free.
+    fn read_at(&self, out: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        if !self.is_hdd {
+            return self.raw_read_at(out, offset);
+        }
+        if self.io != Io::Direct
+            && self.cache_id != 0
+            && kapemero_hdd::slab_cache::is_eligible(out.len())
+            && let Some(cache) = kapemero_hdd::slab_cache::HddSlabCache::global()
+        {
+            return cache.read_through(self.cache_id, offset, out, |slab_off, slab_buf| {
+                let _hdd_guard = kapemero_hdd::hdd_lock::acquire();
+                self.read_full_or_eof(slab_buf, slab_off)
+            });
+        }
+        let _hdd_guard = kapemero_hdd::hdd_lock::acquire();
+        self.raw_read_at(out, offset)
     }
 }
 
@@ -641,6 +693,10 @@ struct Lane {
     capacity: usize,
     /// Bytes started, for round robin among the lanes of a class.
     clock: u64,
+    /// Last dispatched `(file_ptr, end_offset)` for C-LOOK HDD elevator.
+    elevator_head: Option<(usize, u64)>,
+    /// Consecutive times `reads[0]` was skipped by C-LOOK (anti-starvation).
+    elevator_skips: u32,
     /// Enqueued, not yet submitted.
     unsubmitted: Vec<Command>,
     /// Submitted, by sequence number: reads not started, status entries
@@ -921,14 +977,59 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
+        let pick_idx = if kapemero_hdd::elevator::enabled() && lane.reads.len() > 1 {
+            let barrier = lane.statuses.front().map_or(u64::MAX, |&(s, _)| s);
+            let mut cands = [kapemero_hdd::elevator::Candidate {
+                seq: 0,
+                file_id: 0,
+                offset: 0,
+                is_hdd: false,
+            }; kapemero_hdd::elevator::MAX_SCAN_WINDOW];
+            let mut n = 0usize;
+            for &(s, ref r) in lane.reads.iter().take(kapemero_hdd::elevator::MAX_SCAN_WINDOW) {
+                let is_hdd = if (r.request.options & MEMORY_SOURCE) == 0 && !r.request.source.is_null() {
+                    // SAFETY: `request.source` holds a live `Instance<File>` reference until finished.
+                    unsafe { &*(r.request.source as *const Instance<File>) }.state.files.is_hdd
+                } else {
+                    false
+                };
+                cands[n] = kapemero_hdd::elevator::Candidate {
+                    seq: s,
+                    file_id: r.request.source as usize,
+                    offset: r.request.offset,
+                    is_hdd,
+                };
+                n += 1;
+            }
+            kapemero_hdd::elevator::pick_next_index(
+                &cands[..n],
+                barrier,
+                lane.elevator_head,
+                lane.elevator_skips,
+            )
+        } else {
+            0
+        };
+        let &(seq, Read { request, note }) = lane.reads.get(pick_idx)?;
         let staging = staging_bytes(&request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        lane.reads.remove(pick_idx);
+        if pick_idx > 0 {
+            lane.elevator_skips = lane.elevator_skips.saturating_add(1);
+            kapemero_hdd::hdd_lock::ELEVATOR_REORDERS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            lane.elevator_skips = 0;
+        }
+        if (request.options & MEMORY_SOURCE) == 0 && !request.source.is_null() {
+            lane.elevator_head = Some((
+                request.source as usize,
+                request.offset.saturating_add(u64::from(request.source_size)),
+            ));
+        }
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -999,6 +1100,8 @@ impl Lane {
             class: priority.clamp(-1, 1).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
+            elevator_head: None,
+            elevator_skips: 0,
             unsubmitted: Vec::new(),
             reads: VecDeque::new(),
             statuses: VecDeque::new(),
@@ -1481,6 +1584,42 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
+    let ssd_cache_target = if (options & MEMORY_SOURCE) == 0 {
+        kapemero_hdd::ssd_cache::SsdStreamCache::global().and_then(|cache| {
+            // SAFETY: non-null `Instance<File>` owned by the queued request.
+            let files = &unsafe { &*(request.source as *const Instance<File>) }.state.files;
+            if files.cache_id == 0 {
+                return None;
+            }
+            Some((
+                cache,
+                kapemero_hdd::ssd_cache::StreamKey {
+                    file_id: files.cache_id,
+                    offset: request.offset,
+                    source_size: request.source_size,
+                    dest_size: request.destination_size,
+                    transform: (options & (ZLIB | BCPACK)) as u32,
+                    intermediate_size: request.intermediate_size,
+                },
+            ))
+        })
+    } else {
+        None
+    };
+
+    if let Some((cache, key)) = ssd_cache_target {
+        if let Some(decoded) = cache.get_vec(&key) {
+            let n = decoded.len();
+            if n <= size {
+                into_destination(request, size, |out| {
+                    out[..n].copy_from_slice(&decoded);
+                    Ok(n)
+                })?;
+                return Ok(());
+            }
+        }
+    }
+
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
@@ -1492,11 +1631,17 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+    into_destination(request, size, |out| {
+        let written = match tables {
+            Some(tables) => bcpack::decode(bc, &source, out, tables)
+                .map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
+            None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
+        };
+        if let Some((cache, key)) = ssd_cache_target {
+            cache.put(key, &out[..written]);
+        }
+        Ok(written)
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
