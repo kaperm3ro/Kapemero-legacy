@@ -10,3 +10,7 @@ rx580/modmenu/obj/
 *.rpf
 *.log
 *_stderr.txt
+*.ttpf
+*.bin
+*.dmp
+*_stdout.txt
