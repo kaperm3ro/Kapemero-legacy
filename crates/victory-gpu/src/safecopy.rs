@@ -49,16 +49,20 @@ std::arch::global_asm!(
     "victory_safe_put:",
     "test r9, r9",
     "jz 4f",
-    "vpcmpeqd ymm3, ymm3, ymm3",
+    "vpcmpeqd xmm3, xmm3, xmm3",
+    "vinsertf128 ymm3, ymm3, xmm3, 1",
     "2:",
     "vmovdqu ymm1, ymmword ptr [r8]",
-    "vpcmpeqd ymm2, ymm1, ymmword ptr [rdx]",
+    "vextractf128 xmm4, ymm1, 1",
+    "vpcmpeqd xmm2, xmm1, xmmword ptr [rdx]",
+    "vpcmpeqd xmm4, xmm4, xmmword ptr [rdx + 16]",
+    "vinsertf128 ymm2, ymm2, xmm4, 1",
     "vmovmskps eax, ymm2",
     "cmp eax, 255",
     "je 3f",
-    "vpxor ymm2, ymm2, ymm3",
+    "vxorps ymm2, ymm2, ymm3",
     "victory_safe_put_at:",
-    "vpmaskmovd ymmword ptr [rcx], ymm2, ymm1",
+    "vmaskmovps ymmword ptr [rcx], ymm2, ymm1",
     "victory_safe_put_after:",
     "nop",
     "3:",
@@ -92,33 +96,43 @@ std::arch::global_asm!(
     "xor r11d, r11d",
     "test r9, r9",
     "jz 6f",
-    "vpcmpeqd ymm5, ymm5, ymm5",
+    "vpcmpeqd xmm5, xmm5, xmm5",
+    "vinsertf128 ymm5, ymm5, xmm5, 1",
     "2:",
-    "vmovdqu ymm0, ymmword ptr [rdx]",
-    "vpcmpeqb ymm1, ymm0, ymmword ptr [r8]",
-    "vpmovmskb eax, ymm1",
-    "cmp eax, -1",
+    "vmovdqu xmm0, xmmword ptr [rdx]",
+    "vmovdqu xmm3, xmmword ptr [rdx + 16]",
+    "vpcmpeqb xmm1, xmm0, xmmword ptr [r8]",
+    "vpcmpeqb xmm4, xmm3, xmmword ptr [r8 + 16]",
+    "vpand xmm2, xmm1, xmm4",
+    "vpmovmskb eax, xmm2",
+    "cmp eax, 0xffff",
     "je 5f",
     "victory_safe_merge_at:",
-    "vmovdqu ymm2, ymmword ptr [rcx]",
-    "vpblendvb ymm3, ymm0, ymm2, ymm1",
-    "vpcmpeqd ymm4, ymm3, ymm2",
-    "vmovmskps eax, ymm4",
+    "vmovdqu xmm2, xmmword ptr [rcx]",
+    "vpblendvb xmm0, xmm0, xmm2, xmm1",
+    "vpcmpeqd xmm1, xmm0, xmm2",
+    "vmovdqu xmm2, xmmword ptr [rcx + 16]",
+    "vpblendvb xmm3, xmm3, xmm2, xmm4",
+    "vpcmpeqd xmm4, xmm3, xmm2",
+    "vinsertf128 ymm0, ymm0, xmm3, 1",
+    "vinsertf128 ymm1, ymm1, xmm4, 1",
+    "vmovmskps eax, ymm1",
     "xor eax, 255",
     "jz 4f",
     "cmp eax, 255",
     "je 3f",
-    "vpxor ymm4, ymm4, ymm5",
-    "vpmaskmovd ymmword ptr [rcx], ymm4, ymm3",
+    "vxorps ymm1, ymm1, ymm5",
+    "vmaskmovps ymmword ptr [rcx], ymm1, ymm0",
     "jmp 7f",
     "3:",
-    "vmovdqu ymmword ptr [rcx], ymm3",
+    "vmovdqu ymmword ptr [rcx], ymm0",
     "victory_safe_merge_after:",
     "7:",
     "popcnt eax, eax",
     "add r11, rax",
     "4:",
     "inc r10",
+    "vmovdqu ymm0, ymmword ptr [rdx]",
     "vmovdqu ymmword ptr [r8], ymm0",
     "5:",
     "add rcx, 32",
@@ -151,9 +165,12 @@ std::arch::global_asm!(
     "victory_safe_changed_at:",
     "vmovdqu ymm0, ymmword ptr [rcx]",
     "victory_safe_changed_after:",
-    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
-    "vpmovmskb eax, ymm1",
-    "cmp eax, -1",
+    "vextractf128 xmm2, ymm0, 1",
+    "vpcmpeqb xmm1, xmm0, xmmword ptr [rdx]",
+    "vpcmpeqb xmm2, xmm2, xmmword ptr [rdx + 16]",
+    "vpand xmm1, xmm1, xmm2",
+    "vpmovmskb eax, xmm1",
+    "cmp eax, 0xffff",
     "je 4f",
     "vmovdqu ymmword ptr [rdx], ymm0",
     "bts qword ptr [r9], r10",
@@ -307,22 +324,29 @@ pub(crate) unsafe fn merge(title: *mut u8, now: *const u8, held: *mut u8, len: u
 /// # Safety
 /// Both are `len` bytes that can be read; the card may be writing them.
 pub(crate) unsafe fn differ(a: *const u8, b: *const u8, len: usize) -> bool {
-    use std::arch::x86_64::{__m256i, _mm256_loadu_si256, _mm256_or_si256, _mm256_setzero_si256, _mm256_testz_si256, _mm256_xor_si256};
+    use std::arch::x86_64::{
+        __m256i, _mm256_castps_si256, _mm256_castsi256_ps, _mm256_loadu_si256, _mm256_or_ps,
+        _mm256_setzero_ps, _mm256_testz_si256, _mm256_xor_ps,
+    };
     /// # Safety
-    /// [`differ`]'s; the processor has AVX2 (as the code above assumes).
-    #[target_feature(enable = "avx2")]
+    /// [`differ`]'s; the processor has AVX (Sandy Bridge+).
+    #[target_feature(enable = "avx")]
     unsafe fn blocks(a: *const u8, b: *const u8, n: usize) -> bool {
         let mut at = 0;
         while at < n {
-            let mut any = _mm256_setzero_si256();
+            let mut any = _mm256_setzero_ps();
             for k in at..n.min(at + 4) {
                 // SAFETY: block `k`, inside both.
                 let (x, y) = unsafe {
-                    (_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>()), _mm256_loadu_si256(b.add(k * 32).cast::<__m256i>()))
+                    (
+                        _mm256_castsi256_ps(_mm256_loadu_si256(a.add(k * 32).cast::<__m256i>())),
+                        _mm256_castsi256_ps(_mm256_loadu_si256(b.add(k * 32).cast::<__m256i>())),
+                    )
                 };
-                any = _mm256_or_si256(any, _mm256_xor_si256(x, y));
+                any = _mm256_or_ps(any, _mm256_xor_ps(x, y));
             }
-            if _mm256_testz_si256(any, any) == 0 {
+            let any_i = _mm256_castps_si256(any);
+            if _mm256_testz_si256(any_i, any_i) == 0 {
                 return true;
             }
             at += 4;

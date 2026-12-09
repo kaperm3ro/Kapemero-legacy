@@ -121,6 +121,10 @@ fn vector_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> 
     if len < 5 {
         return None;
     }
+    #[cfg(target_arch = "x86_64")]
+    if long != 0 && !std::arch::is_x86_feature_detected!("avx2") {
+        return None;
+    }
     let reg = modrm >> 3 & 7 | if reg_high { 8 } else { 0 };
     let spare = if reg == 1 { 2u8 } else { 1 };
     let mut out = vec![0x51]; // push rcx

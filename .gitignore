@@ -3,3 +3,10 @@ run/
 build.log
 rx580/modmenu/bin/
 rx580/modmenu/obj/
+/target/
+*.exe
+*.dll
+*.pdb
+*.rpf
+*.log
+*_stderr.txt

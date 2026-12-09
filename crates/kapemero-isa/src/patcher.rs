@@ -1,12 +1,14 @@
 //! Layer 1 + Layer 3 static binary rewriter:
 //! - Layer 1: round-trip verified same-length in-place AVX2 -> AVX1 rewrites (0 ns).
-//! - Layer 3: static Â±2 GiB near code-cave stubs for BMI1/BMI2 & 5B+ LZCNT/TZCNT (~2 ns).
+//! - Layer 3: static +-2 GiB near code-cave stubs for BMI1/BMI2 (reg & mem),
+//!   AVX2 256-bit -> AVX1 128-bit, 5B+ LZCNT/TZCNT, and branch-safe fused
+//!   4-byte `lzcnt r32, r32` + `xor r8/r32, 0x1F` (~2 ns).
 //! - Silent traps: 2-byte `UD2` traps for remaining 4-byte / memory LZCNT/TZCNT.
 
 use crate::codecave::{self, LowerKind};
 use crate::{SandyBridgeIssue, classify_instruction, is_console_only, parse_sections};
-use iced_x86::{Decoder, DecoderOptions, Instruction, Mnemonic, OpKind};
-use std::collections::BTreeMap;
+use iced_x86::{Decoder, DecoderOptions, FlowControl, Instruction, Mnemonic, OpKind};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::{OnceLock, RwLock};
 
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +207,19 @@ pub fn try_inplace_avx2_to_avx1(
     Some((rule, buf, len))
 }
 
+#[inline]
+fn record_branch_target(instr: &Instruction, targets: &mut HashSet<u64>) {
+    if matches!(
+        instr.flow_control(),
+        FlowControl::ConditionalBranch | FlowControl::UnconditionalBranch | FlowControl::Call
+    ) {
+        let t = instr.near_branch_target();
+        if t != 0 {
+            targets.insert(t);
+        }
+    }
+}
+
 /// Dry-run simulation on an on-disk PE file: reports exact savings from Layer 1 + Layer 3.
 pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
     let sections = parse_sections(pe)?;
@@ -218,6 +233,8 @@ pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
             continue;
         }
         let code = &pe[start..end];
+        let mut branch_targets = HashSet::new();
+        let mut pending_fused: Vec<(u64, LowerKind)> = Vec::new();
         let mut dec =
             Decoder::with_ip(64, code, u64::from(sec.virtual_address), DecoderOptions::NONE);
         while dec.can_decode() {
@@ -225,14 +242,16 @@ pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
             if instr.is_invalid() {
                 continue;
             }
+            record_branch_target(&instr, &mut branch_targets);
             let Some(issue) = classify_instruction(&instr) else {
                 continue;
             };
             if is_console_only(instr.mnemonic()) {
                 continue;
             }
+            let len = instr.len();
             let rel = (instr.ip() - u64::from(sec.virtual_address)) as usize;
-            let raw = &code[rel..rel + instr.len()];
+            let raw = &code[rel..rel + len];
 
             if let Some((rule, _, _)) = try_inplace_avx2_to_avx1(&instr, raw) {
                 stats.in_place_rewritten += 1;
@@ -243,10 +262,37 @@ pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
                 stats.cave_lowered += 1;
                 stats.cave_bytes += scratch.len() + 5;
                 *stats.by_rule.entry(kind.rule_name()).or_insert(0) += 1;
+            } else if instr.mnemonic() == Mnemonic::Lzcnt && len == 4 && rel + 4 < code.len() {
+                let mut peek = Decoder::with_ip(
+                    64,
+                    &code[rel + 4..code.len().min(rel + 19)],
+                    instr.next_ip(),
+                    DecoderOptions::NONE,
+                );
+                let next_i = peek.decode();
+                if !next_i.is_invalid()
+                    && let Some(kind) = codecave::classify_lzcnt_xor1f(&instr, &next_i)
+                {
+                    let _ = dec.decode(); // consume fused xor
+                    pending_fused.push((instr.next_ip(), kind));
+                    continue;
+                }
+                stats.silent_trapped += 1;
             } else if matches!(issue, SandyBridgeIssue::SilentWrongResult(_)) {
                 stats.silent_trapped += 1;
             } else {
                 stats.remaining_veh += 1;
+            }
+        }
+        for (mid_va, kind) in pending_fused {
+            if !branch_targets.contains(&mid_va) {
+                scratch.clear();
+                codecave::emit_stub_body(kind, &mut scratch);
+                stats.cave_lowered += 1;
+                stats.cave_bytes += scratch.len() + 5;
+                *stats.by_rule.entry(kind.rule_name()).or_insert(0) += 1;
+            } else {
+                stats.silent_trapped += 1;
             }
         }
     }
@@ -291,7 +337,17 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
         next_va: u64,
         len: usize,
         kind: LowerKind,
-        silent_orig: Option<[u8; 15]>,
+        silent_orig: Option<(u8, [u8; 15])>,
+    }
+
+    struct PendingFused {
+        rel: usize,
+        va: u64,
+        mid_va: u64,
+        next_va: u64,
+        total_len: usize,
+        kind: LowerKind,
+        orig_lzcnt: [u8; 15],
     }
 
     struct SecPlan {
@@ -309,7 +365,7 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
     let mut stub_buf = Vec::with_capacity(64);
     let mut est_cave_bytes: usize = 0;
 
-    // Pass 1: Read-only scan across all executable sections + register lock-free code ranges.
+    // Pass 1: Read-only scan across executable sections + branch-target validation.
     for sec in sections.iter().filter(|s| s.is_executable()) {
         let sec_size = if sec.virtual_size > 0 {
             sec.virtual_size as usize
@@ -331,6 +387,8 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
             in_place: Vec::new(),
             traps: Vec::new(),
         };
+        let mut branch_targets = HashSet::new();
+        let mut pending_fused: Vec<PendingFused> = Vec::new();
 
         let code = unsafe { std::slice::from_raw_parts(sec_va as *const u8, sec_size) };
         let mut dec = Decoder::with_ip(64, code, sec_va as u64, DecoderOptions::NONE);
@@ -339,6 +397,7 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
             if instr.is_invalid() {
                 continue;
             }
+            record_branch_target(&instr, &mut branch_targets);
             let Some(issue) = classify_instruction(&instr) else {
                 continue;
             };
@@ -360,7 +419,7 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                 let silent_orig = if matches!(issue, SandyBridgeIssue::SilentWrongResult(_)) && len <= 15 {
                     let mut orig = [0u8; 15];
                     orig[..len].copy_from_slice(raw);
-                    Some(orig)
+                    Some((len as u8, orig))
                 } else {
                     None
                 };
@@ -373,6 +432,38 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                     kind,
                     silent_orig,
                 });
+            } else if use_cave && instr.mnemonic() == Mnemonic::Lzcnt && len == 4 && rel + 4 < code.len() {
+                let mut peek = Decoder::with_ip(
+                    64,
+                    &code[rel + 4..code.len().min(rel + 19)],
+                    instr.next_ip(),
+                    DecoderOptions::NONE,
+                );
+                let next_i = peek.decode();
+                if !next_i.is_invalid()
+                    && let Some(kind) = codecave::classify_lzcnt_xor1f(&instr, &next_i)
+                {
+                    let _ = dec.decode();
+                    let mut orig_lzcnt = [0u8; 15];
+                    orig_lzcnt[..4].copy_from_slice(raw);
+                    pending_fused.push(PendingFused {
+                        rel,
+                        va: instr.ip(),
+                        mid_va: instr.next_ip(),
+                        next_va: next_i.next_ip(),
+                        total_len: 4 + next_i.len(),
+                        kind,
+                        orig_lzcnt,
+                    });
+                    continue;
+                }
+                let mut orig = [0u8; 15];
+                orig[..4].copy_from_slice(raw);
+                plan.traps.push((
+                    rel,
+                    TrapSite { va: instr.ip(), len: 4, orig },
+                ));
+                stats.silent_trapped += 1;
             } else if matches!(issue, SandyBridgeIssue::SilentWrongResult(_)) && len >= 2 && len <= 15 {
                 let mut orig = [0u8; 15];
                 orig[..len].copy_from_slice(raw);
@@ -389,10 +480,34 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                 stats.remaining_veh += 1;
             }
         }
+
+        // Resolve fused candidates against collected branch targets (zero false fusions).
+        for pf in pending_fused {
+            if !branch_targets.contains(&pf.mid_va) {
+                stub_buf.clear();
+                codecave::emit_stub_body(pf.kind, &mut stub_buf);
+                est_cave_bytes += stub_buf.len() + 5;
+                cave_sites.push(CaveSite {
+                    sec_idx,
+                    rel: pf.rel,
+                    va: pf.va,
+                    next_va: pf.next_va,
+                    len: pf.total_len,
+                    kind: pf.kind,
+                    silent_orig: Some((4, pf.orig_lzcnt)),
+                });
+            } else {
+                plan.traps.push((
+                    pf.rel,
+                    TrapSite { va: pf.va, len: 4, orig: pf.orig_lzcnt },
+                ));
+                stats.silent_trapped += 1;
+            }
+        }
         plans.push(plan);
     }
 
-    // Pass 2: Allocate Â±2 GiB W^X code cave, emit all Layer 3 stubs, seal RX.
+    // Pass 2: Allocate +-2 GiB W^X code cave, emit all Layer 3 stubs, seal RX.
     if !cave_sites.is_empty() {
         let near = unsafe { codecave::alloc_near_cave(base as u64, img_end, est_cave_bytes + 4096) };
         if let Some((cave_base, cave_cap)) = near {
@@ -425,15 +540,10 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                 };
 
                 if !emitted {
-                    // Graceful fallback if jump ever went out of range.
-                    if let Some(orig) = site.silent_orig {
+                    if let Some((trap_len, orig)) = site.silent_orig {
                         plans[site.sec_idx].traps.push((
                             site.rel,
-                            TrapSite {
-                                va: site.va,
-                                len: site.len as u8,
-                                orig,
-                            },
+                            TrapSite { va: site.va, len: trap_len, orig },
                         ));
                         stats.silent_trapped += 1;
                     } else {
@@ -452,14 +562,10 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                 "kapemero-isa: could not allocate near +-2 GiB code cave; falling back to VEH/UD2"
             );
             for site in cave_sites {
-                if let Some(orig) = site.silent_orig {
+                if let Some((trap_len, orig)) = site.silent_orig {
                     plans[site.sec_idx].traps.push((
                         site.rel,
-                        TrapSite {
-                            va: site.va,
-                            len: site.len as u8,
-                            orig,
-                        },
+                        TrapSite { va: site.va, len: trap_len, orig },
                     ));
                     stats.silent_trapped += 1;
                 } else {
