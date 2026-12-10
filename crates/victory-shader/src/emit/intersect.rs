@@ -29,6 +29,7 @@ use super::{Attr, Bin, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, p
 use crate::bvh;
 use crate::resource::BvhNodes;
 
+
 #[cfg(test)]
 thread_local! {
     /// The tests' stand-in for title memory ([`Lower::bvh_memory`]): a
@@ -123,6 +124,20 @@ impl<'a> Lower<'a> {
             x.push(self.i32_of(v)?);
         }
         let pointer = x[0];
+        if super::rt_miss() {
+            let c = self.cur;
+            let k4 = self.s.m.i32(4);
+            let k6 = self.s.m.i32(6);
+            let pair = self.s.m.bin(c, Bin::And, pointer, k6);
+            let is_box = self.s.m.cmp(c, pred::EQ, pair, k4);
+            let none = self.s.m.i32(bvh::NONE);
+            let miss = bvh::MISS.map(|f| self.s.m.i32(f.to_bits()));
+            for k in 0..4 {
+                let r = self.s.m.select(c, is_box, none, miss[k]);
+                self.write(inst, Reg::V(dst + k as u8), r, guard);
+            }
+            return Ok(());
+        }
         let pointer_high = wide.then(|| x[1]);
         let f: Vec<V> = x[1 + usize::from(wide)..]
             .iter()

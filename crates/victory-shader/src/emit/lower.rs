@@ -23,6 +23,21 @@ pub fn hdr_clamp() -> bool {
 }
 
 const HDR_MAX: f32 = 65024.0;
+
+/// Scrubs NaN/Inf to 0.0 on floating-point `textureStore.f32` UAV image writes
+/// (`VICTORY_NAN_SCRUB=1`; off by default so existing shader caches keep their
+/// key). Adapted from Maykzera/victory-rtx3060 & VIctory-Hydra (GPL-3.0-or-later)
+/// to stop compute/lighting UAV NaNs from blooming into black/blue blobs on
+/// faces and sky while preserving finite negative values (normals/velocity).
+pub fn rt_miss() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_MISS").is_some_and(|v| v == "1"))
+}
+
+pub fn nan_scrub() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_NAN_SCRUB").is_some_and(|v| v == "1"))
+}
 use crate::gfx10::{Dpp, Fields, NULL, Operand};
 use crate::io::{Barycentric, Export, Input, Interp, Io, Target};
 use crate::ir::{EXEC, Exit, Inst, Program, Reg, Value};
@@ -6261,6 +6276,23 @@ impl<'a> Lower<'a> {
         let hi = self.binary(36, lo, max); // FMin
         let nan = self.is_nan_f32(f);
         self.s.m.select(c, nan, zero, hi)
+    }
+
+    /// Zeroes NaN and +/-Inf on UAV `textureStore.f32` channels when
+    /// `VICTORY_NAN_SCRUB=1`, leaving all finite values (including negative
+    /// normals/motion vectors) intact.
+    fn scrub_nonfinite(&mut self, f: V) -> V {
+        if !nan_scrub() {
+            return f;
+        }
+        let c = self.cur;
+        let bits = self.as_int(f);
+        let mask = self.s.m.i32(0x7FFF_FFFF);
+        let abs = self.s.m.bin(c, Bin::And, bits, mask);
+        let inf = self.s.m.i32(0x7F80_0000);
+        let bad = self.s.m.cmp(c, pred::IUGE, abs, inf);
+        let zero = self.s.m.f32(0);
+        self.s.m.select(c, bad, zero, f)
     }
 
     /// `a - floor(a)`, which on the hardware never reaches 1.0: where it
@@ -14407,7 +14439,7 @@ impl<'a> Lower<'a> {
                 // d16: two f16 channels per VGPR, low half first.
                 let r = if *d16 { k / 2 } else { k };
                 let v = inst.read(Reg::V(reg + r)).ok_or("image store data")?;
-                vals.push(if *d16 {
+                let raw_val = if *d16 {
                     let mut x = self.i32_of(v)?;
                     if k % 2 == 1 {
                         let k16 = self.s.m.i32(16);
@@ -14418,7 +14450,8 @@ impl<'a> Lower<'a> {
                         .op(self.cur, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[x])
                 } else {
                     self.float_of(v)?
-                });
+                };
+                vals.push(self.scrub_nonfinite(raw_val));
             }
             let h = self.handle(site, src, false, props)?;
             let at = self.begin_guarded(guard);

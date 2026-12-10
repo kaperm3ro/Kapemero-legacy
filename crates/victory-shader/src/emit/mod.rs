@@ -122,9 +122,10 @@ pub use sampler::StaticSampler;
 pub use lower::{
     barycentrics_supported, emu_fast_on, emu_indexed_on, emu_pack_on, emu_vs_cull_on, emulate_mesh,
     hdr_clamp, host_int64, host_min_wave, host_settings,
-    mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, nvidia_guard_all_direct,
-    pascal_bary_on, set_barycentrics_supported, set_emulate_mesh, set_host_int64,
-    set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave, table_slot_words,
+    mesh_emu_vs_for_ps, mesh_fast_on, mesh_full_on, mesh_oob_cull_on, nan_scrub, rt_miss,
+    nvidia_guard_all_direct, pascal_bary_on, set_barycentrics_supported, set_emulate_mesh,
+    set_host_int64, set_host_max_wave, set_host_min_wave, set_host_rdna, set_thread_max_wave,
+    table_slot_words,
 };
 pub use rect::rect_list_gs;
 

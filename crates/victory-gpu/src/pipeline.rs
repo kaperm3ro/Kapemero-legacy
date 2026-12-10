@@ -67,8 +67,110 @@ pub(crate) struct Shader {
     /// Its part in the light probe (`crate::lightprobe`).
     #[cfg(windows)]
     pub(crate) probe: Option<crate::lightprobe::Role>,
+    /// One-time character skin/decoration bake or BRDF/hair LUT pixel shader
+    /// detected by hash or DXBC container name (`PS_BakeDecorations*`,
+    /// `PS_DecorationBlend*`, adapted from caiocpl/victory-low-end).
+    #[cfg(windows)]
+    pub(crate) is_bake: bool,
+    /// Dead RT-only compute shader when `VICTORY_BVH_BUILDER=0` (adapted from
+    /// Dathinel/victory-4gb & VIctory-LITE): 0 = normal, 1 = `bvh_skinning` /
+    /// `CopyForBVHUpdate`, 2 = RT-only probe passes (`CS_Primary_GatherCopy`,
+    /// `GatherVBuffer_WithFar`, `CS_ShadeCopy`, `RegisterAllocationRequests`).
+    #[cfg(windows)]
+    pub(crate) rt_dead: u8,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+}
+
+/// Verified Polaris/RX 580 anti-hang hashes (`rx580/skip/skip_killfx.txt`).
+/// ScreenProbes trace/filter/inject/gather are kept ON so ambient.rs bounce
+/// lighting and interiors never collapse to pitch black (verified Boot #25 vs #26).
+#[cfg(windows)]
+const RX580_RT_WORK_HASHES: [&str; 4] = [
+    // skip_killfx.txt (prevents Polaris driver hang after kills)
+    "2aa06cafcc9be3ea",
+    "e85aaf54ee791f05",
+    "618a9eb51df0501d",
+    "c3878e7eee5ae6e5",
+];
+
+#[cfg(windows)]
+const RX580_RT_PROBE_HASHES: [&str; 0] = [];
+
+#[cfg(windows)]
+fn is_bake_shader(stage: &str, hash: &str, container: &[u8]) -> bool {
+    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    if stage == "pixel" {
+        if make::BAKE_PIXEL_SHADERS.contains(&hash) {
+            return true;
+        }
+        return has(b"PS_BakeDecorations") || has(b"PS_DecorationBlend");
+    }
+    if stage == "compute" {
+        return has(b"CS_DecorationCopy")
+            || has(b"CS_DecorationDilate")
+            || has(b"CS_Bake")
+            || has(b"CS_LUT3DBake")
+            || has(b"PreBake");
+    }
+    false
+}
+
+#[cfg(windows)]
+fn rt_dead_kind(stage: &str, hash: &str, container: &[u8]) -> u8 {
+    if stage != "compute" {
+        return 0;
+    }
+    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    // Never skip ambient.rs dependencies, raster skinning, or SSS skin shaders.
+    if has(b"TemporalResolve")
+        || has(b"CacheScreenSpaceRadiance")
+        || has(b"CSComputeSkinning")
+        || has(b"PedStandardSkinning")
+        || has(b"PosOnlyLodSkinning")
+        || has(b"CS_SSS")
+    {
+        return 0;
+    }
+    if RX580_RT_WORK_HASHES.contains(&hash)
+        || has(b"CopyForBVHUpdate")
+        || has(b"CS_DeferredFallback_BVH")
+    {
+        return 1;
+    }
+    if RX580_RT_PROBE_HASHES.contains(&hash)
+        || has(b"CS_Primary_GatherCopy")
+        || has(b"GatherVBuffer_WithFar")
+        || has(b"CS_ShadeCopy")
+        || has(b"RegisterAllocationRequests")
+    {
+        return 2;
+    }
+    0
+}
+
+#[cfg(windows)]
+fn skip_rt_work_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_RT_WORK").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipelines: skipping dead BVH skinning compute passes while BVH builder is off (VICTORY_SKIP_RT_WORK=1)");
+        }
+        on
+    })
+}
+
+#[cfg(windows)]
+fn skip_rt_probes_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_SKIP_RT_PROBES").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("pipelines: skipping dead RT-only light-probe passes while BVH builder is off (VICTORY_SKIP_RT_PROBES=1)");
+        }
+        on
+    })
 }
 
 impl Shader {
@@ -120,14 +222,48 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .or_insert_with(|| {
             KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            let hash = full.to_hex()[..16].to_owned();
+            #[cfg(windows)]
+            let ambient = (stage == "compute").then(|| crate::ambient::role(bytes)).flatten();
+            #[cfg(windows)]
+            let probe = crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten();
+            #[cfg(windows)]
+            let is_bake = is_bake_shader(stage, &hash, bytes);
+            #[cfg(windows)]
+            let rt_dead = if ambient.is_some() || probe.is_some() {
+                0
+            } else {
+                rt_dead_kind(stage, &hash, bytes)
+            };
+            #[cfg(windows)]
+            {
+                static BAKE_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static RT_DEAD_COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if is_bake {
+                    let n = BAKE_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 12 || n.is_multiple_of(10) {
+                        tracing::info!(hash = %hash, total_bakes = n, "bake shader detected by container/hash");
+                    }
+                }
+                if rt_dead != 0 {
+                    let n = RT_DEAD_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                    if n <= 16 || n.is_multiple_of(10) {
+                        tracing::info!(hash = %hash, kind = rt_dead, total_rt_dead = n, "dead RT compute shader tagged");
+                    }
+                }
+            }
             Arc::new(Shader {
                 stage,
-                hash: full.to_hex()[..16].to_owned(),
+                hash,
                 container: bytes.to_vec(),
                 #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
+                ambient,
                 #[cfg(windows)]
-                probe: crate::lightprobe::on().then(|| crate::lightprobe::role(bytes)).flatten(),
+                probe,
+                #[cfg(windows)]
+                is_bake,
+                #[cfg(windows)]
+                rt_dead,
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -695,10 +831,21 @@ pub(crate) fn is_skipped(this: This) -> bool {
     if this.is_null() {
         return false;
     }
+    let p_fast = pipeline(this);
+    if !builder_runs() {
+        let skip_skin = skip_rt_work_on();
+        let skip_probes = skip_rt_probes_on();
+        if (skip_skin || skip_probes)
+            && p_fast.shaders.iter().any(|s| {
+                (skip_skin && s.rt_dead == 1) || (skip_probes && s.rt_dead == 2)
+            })
+        {
+            return true;
+        }
+    }
     let read = skips_read();
     if skip_strand_hair_on() {
-        let p = pipeline(this);
-        if p.shaders.iter().any(|s| STRAND_HAIR_SHADERS.contains(&s.hash.as_str())) {
+        if p_fast.shaders.iter().any(|s| STRAND_HAIR_SHADERS.contains(&s.hash.as_str())) {
             return true;
         }
     }

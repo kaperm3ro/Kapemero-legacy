@@ -109,7 +109,8 @@ impl Pending {
     /// leave character skin, LUTs, or lighting broken for the whole session.
     pub(crate) fn is_critical_bake(&self) -> bool {
         self.shaders.iter().any(|s| {
-            BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+            s.is_bake
+                || BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
                 || s.ambient.is_some()
                 || s.probe.is_some()
         })

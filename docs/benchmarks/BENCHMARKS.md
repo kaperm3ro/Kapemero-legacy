@@ -1,29 +1,22 @@
-# Benchmark Results - Kapemero-legacy
+# Benchmark Results (Boots #13 to #28)
 
-See [METHODOLOGY.md](METHODOLOGY.md) for test controls and [raw-data/benchmarks.csv](raw-data/benchmarks.csv) for machine-readable data.
+All measurements were recorded on the reference legacy bench (`i7-2600 4C/8T`, `16 GB DDR3-1333`, `RX 580 2048SP 8 GB`, `H61 PCIe 2.0`, `HDD E: + SSD C: cache`) at `1280x720` output. See [METHODOLOGY.md](METHODOLOGY.md) for controls and [raw-data/benchmarks.csv](raw-data/benchmarks.csv) for machine-readable data.
 
-## Measured Optimization Deltas & Regressions
+## Progression Summary (3D Gameplay)
 
-| Change Tested | Before | After | Measured Impact | Supporting Runs |
-| :--- | :--- | :--- | :--- | :--- |
-| **Async Readback Queue (`VICTORY_RELAY_COPY=1/2`)** | 125.4-145.3 ms copy-back | 2.8-6.3 ms copy-back | **-95% copy-back time** | Boot #17A -> Boot #18-#24 |
-| **Card Buffers >= 64 KiB (`MIN_KB=64`)** | 15.8 MB/frame CPU snapshots | 0.0 MB/frame (`snap=0MB`) | **-100% CPU snapshot overhead** | Boot #18 -> Boot #19-#24 |
-| **Unified 32 GB SSD Cache (`BCPACK_CACHE_DIR`)** | 54.0% hit rate (53,383 HDD reads) | **98.0%-98.2% hit rate** (13,759 HDD reads, 17.97 GB saved) | **-74% HDD reads** | Boot #22 -> Boot #24 |
-| **Series S Stream Pool Patch (`0x24796BC`, 3,072 MiB)** | 3,977 MiB pool, 0.59 GB FreeRAM | 3,072 MiB pool, **1.61-2.83 GB FreeRAM** | **~905 MiB pool saved, 0 cutscene stalls** | Boot #22 -> Boot #24 |
-| **Split Bake (10 s) vs Compute (50 ms) Wait (`make.rs`)** | 10,182.7 ms freeze on new compute PSO | **330.9 ms** max spike, `dropped 0` | **-96.7% worst-case hitch** | Boot #23 -> Boot #24 |
-| **Remove `TEXTURE_LOOK_MS=50` + `CARD_ROOM_FOR_TARGETS_MB=1536`** | 16.06M unmapped polls, 1,087 ms texture mean | **522k polls (-30x)**, **447 ms mean** (<100 ms median) | **-59% texture latency, -50% evictions** | Boot #23 -> Boot #24 |
+| Boot | Patch / Profile | Scene (Draws) | Avg FPS | Frametime | CPU Prep | GPU Wait | Copy-Back | Descriptor Sync | Heap Buf | SSD Hit % | Free RAM |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **#13** | `v1` (`diag`) | Prison (5.1k) | `0.60` | `1650 ms` | `1200 ms` | `30.0 ms` | `120 ms` | -- | -- | -- | -- |
+| **#16** | `v4` (`release` ThinLTO) | Prison Yard (3.6k) | `4.40` | `227.5 ms` | `110.0 ms` | `13.1 ms` | `103.8 ms` | -- | -- | -- | -- |
+| **#18** | `v6` (ISA 98.15%, `RELAY_COPY`) | Prison 3D (3.1k) | `6.40` | `155.2 ms` | `40.7 ms` | `108.3 ms` | `6.3 ms` | -- | -- | -- | -- |
+| **#19B** | `v7` (`0.75`, `CARD_MIN_KB=64`) | Prison Cell (4.3k) | `7.00` | `142.4 ms` | `55.1 ms` | `68.3 ms` | `5.3 ms` | -- | -- | -- | -- |
+| **#25** | `v12` (`RT_MISS`, `NAN_SCRUB`) | Open World (3.8k, n=150) | `6.17` | `174.4 ms` | `47.2 ms` | `51.2 ms` | `6.0 ms` | `27.7 ms` | `5.9 ms` | `94.4%` | `0.7-1.2 GB` |
+| **#26** | `v13` (`sandybridge`, `THIN=1/4T`) | Open World (2.6k, n=40) | `7.27` | `253.1 ms` | `95.7 ms` | `44.9 ms` | `7.5 ms` | `11.7-14.3 ms` | `24.2 ms` | `99.2%` | `2.2-3.3 GB` |
+| **#27** | **`v13.2` (`THIN=0`, `0.67`, RX580)** | **Open World (4.0k, n=25)** | **`7.49`** *(up to `8.3`)* | **`134.8 ms`** | **`40.5 ms`** | **`0.0 ms`** | **`7.3 ms`** | **`5.8-6.4 ms`** | **`3.9 ms`** | **`99.5%`** | **`2.6-3.0 GB`** |
+| **#28** | `v14A` A/B (`THIN=1/2T`, 78m) | Open World (4.9k, n=754) | `4.67` | `235.0 ms` | `47.6 ms` | `0.3 ms` | `8.0 ms` | `14.0 ms` | `27.6 ms` | `94.2%` | `1.1-1.6 GB` |
 
-## Full Progression Table (Boot #13 to Boot #24)
-
-| Boot | Profile / Patch | Scene (Draws) | Scale | FPS | Frametime | CPU Prep | GPU | Copy-Back | Commit / WS |
-| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Boot #13** | `diag` v1 | Interior (~5.1k) | 0.67 | 0.6 | 1650 ms | ~1200 ms | ~30 ms | ~120 ms | 17.4 / 11.0 GB |
-| **Boot #15** | `diag` v3 | Interior (4,405) | 1.00 | 2.6 | 379.7 ms | 199.6 ms | 15.5 ms | 114.6 ms | 17.4 / 11.0 GB |
-| **Boot #16** | `release` v4 | Exterior (3,595) | 1.00 | 4.4 | 227.5 ms | ~110 ms | 13.1 ms | 103.8 ms | 19.4 / 11.5 GB |
-| **Boot #18** | `release` v6 | Interior (3,144) | 1.00 | 6.4 | 155.2 ms | 40.7 ms | 108.3 ms | 6.3 ms | 17.5 / 13.2 GB |
-| **Boot #19B** | `release` v7 | Dense Int (4,255) | 0.75 | **7.0** | **142.4 ms** | 55.1 ms | **68.3 ms** | 5.3 ms | 17.1 / 12.1 GB |
-| **Boot #20A** | `release` v8 | Open World Cold (7,386) | 0.75 | 2.3 | 436.5 ms | 86.1 ms | 10.8 ms | 5.8 ms | 19.9 / 7.5 GB |
-| **Boot #22** | `release` v9.1 | Boat / Beach (3,605) | 0.75 | 6.4 | 156.4 ms | 43.2 ms | 101.6 ms | 6.0 ms | 15.3 / 10.5 GB |
-| **Boot #23** | `release` v10 | Boat / Beach (3,635) | 0.75 | 6.3 | 158.3 ms | 42.3 ms | 71.4 ms | 7.1 ms | 17.5 / 9.7 GB |
-| **Boot #24A** | `release` v11 | Boat / Beach (3,725) | 0.75 | **6.4** | **156.0 ms** | **42.6 ms** | **71.0 ms** | **5.3 ms** | **16.9 / 10.5 GB** |
-| **Boot #24B** | `release` v11 | Menu / Light (144) | 0.75 | **30.0** | **33.3 ms** | **11.2 ms** | **0.0 ms** | **0.1 ms** | **16.4 / 10.0 GB** |
+## Key Takeaways
+1. **GPU Bottleneck Eliminated in Boot #27:** `on the GPU` wait dropped to **`0.0 ms`** across all 25 dense open-world samples (`64.6%` GPU busy -> `~11.14 FPS` hardware ceiling on RX 580 with clouds ON).
+2. **Descriptor Sync Cut by 78%:** `VICTORY_PORT_DESCRIPTORS=1` + `recomp [tables]` reduced heap sync from `27.7 ms` (`846k` slots) in Boot #25 to `5.8-6.4 ms` (`88k` slots) in Boot #27.
+3. **Worst-Case Stutter Cut by 98%:** Max frame spike fell from `10,182 ms` (Boot #23) and `493.8 ms` (Boot #25) down to **`146.3-190.7 ms`** in Boot #27 (`~1% low = 5.73 FPS`, median frame-to-frame delta `8.4 ms`).
+4. **A/B Proof Against `VICTORY_THIN=1` on 4C/8T:** Even with `THIN_THREADS=2`, Boot #28 regressed by `-2.82 FPS` (`+70 ms` lock contention on `renderer port 6`). See full analysis in [BOOT27_28_CPU_AUDIT.md](../reports/BOOT27_28_CPU_AUDIT.md).

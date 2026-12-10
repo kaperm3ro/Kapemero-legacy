@@ -17,3 +17,12 @@ Confirmed issues observed on the reference Sandy Bridge + Polaris + 16 GB DDR3 +
 ## Open / Active Issues
 - **Dark patches on character faces & bright sky artifacts:** Under investigation for Patch v12 (`VICTORY_PAGE_WRITES` DirectStorage sync + `ambient.rs` Air pass NaN/negative scrub).
 - **Open-world VEH hotspots (Boot #20):** Four city/combat instructions (`tzcnt+jmp`, `bzhi[mem]`, `vcvtps2ph[mem]`, `vfmadd213ss[rsp+idx]`) are queued for `kapemero-isa` Wave 7.
+
+## Verified Regressions & Open Issues (Boots #21-#28)
+* **AMD `DxCache` resets / 25-min shader recompile:** Never run `victory.exe` or `warm` as Administrator. Elevated Windows sessions isolate AMD's shader cache.
+* **Pitch-black interiors & boat (`Boot #26`):** Do **not** skip `ScreenProbes` (`sptrace`, `spfilter`, `spinject`, `probegather`); `ambient.rs` relies on them for indoor bounce lighting.
+* **Sky/surface fragments (`Boot #26`):** Keep `VICTORY_SKIP_CLEAR=0`.
+* **Severe CPU stall on 4C/8T (`Boot #26` & `Boot #28`):** Keep `VICTORY_THIN=0` on 4-core Sandy Bridge CPUs (`THIN=1` caused `71.7 ms` lock contention on `renderer port 6` and 7x worse `Heap Buffers`).
+* **Polygon explosion + heartbeat deadlock on RX 580 (`Boot #21`):** Keep `VICTORY_MESH_PACKED=0`; use `VICTORY_EMU_INDEXED=1` + `VICTORY_EMU_VS_CULL=1` instead.
+* **Muted phone-call softlock (Hamlet Penitentiary call, `Boot #28`):** Under investigation; use a post-prologue save or reload checkpoint if dialogue audio stalls during low-FPS interiors.
+* **Black diffuse mask on character faces (Open -- Pillar 5):** Persists after `LUT_SAMPLER_FIX=1`; queued for GPU-written skin-bake protection (`VICTORY_KEEP_GPU_WRITTEN`).

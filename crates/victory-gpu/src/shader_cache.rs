@@ -392,6 +392,16 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::table_slot_words() {
             bytes.extend_from_slice(b"VICTORY_TABLE_SLOT_WORDS=1");
         }
+        // `VICTORY_RT_MISS=1`: short-circuits BVH ray-node intersections to
+        // immediate misses when hardware/software BVH builder is off.
+        if victory_shader::emit::rt_miss() {
+            bytes.extend_from_slice(b"VICTORY_RT_MISS=1");
+        }
+        // `VICTORY_NAN_SCRUB=1`: zeroes NaN/Inf on float UAV `textureStore.f32`
+        // writes so compute/lighting NaNs cannot spread across faces and sky.
+        if victory_shader::emit::nan_scrub() {
+            bytes.extend_from_slice(b"VICTORY_NAN_SCRUB=1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

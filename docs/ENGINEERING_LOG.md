@@ -20,3 +20,39 @@ Chronological record of every session, diagnostic, root cause, and measured outc
 | **Boot #22** | Validate Patch v9.1 stability in open-world boat/beach gameplay. | `MESH_PACKED=0`, `PIPELINE_WORKERS=4`, `BCPACK_CACHE_MB=32768`, `FLOOR_GLOSS_FIX=1`, `AMBIENT=0.65`. | **0 crashes / 0 TDRs**; playable boat/beach (**5.3-9.0 FPS**, 23-24 FPS menus); identified split SSD cache (54% hit), 3,977 MiB pool pressure, and 250 ms bake timeout. |
 | **Boot #23** | High RAM (14.9/16 GB), slow texture queue (28.8 s), black face bakes, HDR NaN sky. | **Patch v10:** byte-checked `stream_budget.rs` at `0x24796BC` (**3,072 MiB** Series S pool), `PS_DecorationBlend_*` in `BAKE_PIXEL_SHADERS`, `clamp_hdr` NaN->0, unified SSD cache dir, `CARD_ROOM_FOR_TARGETS_MB=1536`. | SSD cache jumped **54% -> 89.4%** (15 GB saved); texture wait cut **-38%**; exposed 10.18 s freeze on new compute PSO + 16M unmapped polling from `TEXTURE_LOOK_MS=50`. |
 | **Boot #24** | Eliminate 10.18 s compute freezes and 16M unmapped texture polling. | **Patch v11:** split `Pending::is_critical_bake()` (10 s) vs screen (500 ms) vs compute (50 ms) in `make.rs`; removed `TEXTURE_LOOK_MS=50`; enabled `JOIN_COPIES=1` & `TABLE_SLOT_WORDS=1`; tightened card buffers/windows. | **0 freezes** (max frame spike **10,182 ms -> 330.9 ms**); unmapped polling cut **30x** (16.06M -> 522k); SSD cache **98.0%-98.2%** (17.97 GB saved); texture mean latency **447 ms** (median <100 ms); **FreeRAM 1.61-2.83 GB**; **30.0 FPS** menus, **5.0-6.6 FPS** dense 3D. |
+
+---
+
+## Boots #21 to #28 (Open-World Stability, GPU Inversion & CPU Audit)
+
+### Boot #21 (Patch v9) -- Cooperative HDD Validation & `MESH_PACKED` Regression
+* **Changes:** Limited HDD concurrent reads to `2`, raised SSD cache to `20 GB`, tested `VICTORY_MESH_PACKED=1`, `VICTORY_TEX_PACE=1`, `PIPELINE_WORKERS=2`.
+* **Result:** SSD cache reached `89.4%` (`3.37 GB` saved, HDD load `20-43%`), but `VICTORY_MESH_PACKED=1` caused polygon explosions on Polaris and a heartbeat deadlock (`stalled_s=10 -> 50`) when 6 emulated mesh pipelines compiled back-to-back.
+
+### Boot #22 (Patch v9.1 "Safe Margin") -- First Smooth Open-World Boat Gameplay
+* **Changes:** Reverted `MESH_PACKED=0`, `TEX_PACE=0`, `RESIDENCY_PRIORITY=0`, restored 4 pipeline workers, expanded SSD cache to `32 GB`, `FLOOR_GLOSS_FIX=1`, `AMBIENT=0.65`.
+* **Result:** **6-10 FPS** on the boat (`15 FPS` lighter scenes), **0 crashes, 0 TDRs**, HDD `E:` at **0% utilization** during boat gameplay. Exposed high RAM pressure from the default `3977 MiB` Series S streaming pool (`0.59 GB` free RAM).
+
+### Boot #23 (Patch v10) -- `stream_budget.rs` (`0x24796bc`)
+* **Changes:** Implemented `stream_budget.rs` patching the Series S streaming pool from `3977 MiB -> 3072 MiB`, enabled `HDR_CLAMP=1`, tested `TEXTURE_LOOK_MS=50`.
+* **Result:** 20 minutes continuous open-world without crashes; SSD cache `89.4%` (`15 GB` saved), texture latency `-38%`. Exposed a `10.18 s` freeze under the bridge (global `LASTING_WAIT_MS=10000`) and 24x `unmapped` polling from `TEXTURE_LOOK_MS=50`.
+
+### Boot #24 (Patch v11) -- Elimination of 10-Second Freezes
+* **Changes:** Restricted 10 s pipeline wait exclusively to one-time bake shaders (`COMPUTE_WAIT=50 ms`, `SCREEN_WAIT=500 ms`); removed `TEXTURE_LOOK_MS=50`.
+* **Result:** Worst frame spike dropped from **`10,182.7 ms -> 330.9 ms`**, `unmapped` fell **30x** (`16.06M -> 522k`), `Heap Buffers` `0.2-5.0 ms`, SSD hit rate **`98.0-98.2%`** (`17.97 GB` saved), `FreeRAM` `1.6-2.8 GB`. RX 580 saturated at `65-121 ms`.
+
+### Boot #25 (Patch v12) -- Clean Sky & Reflections (`RT_MISS` + `NAN_SCRUB`)
+* **Changes:** Enabled `VICTORY_RT_MISS=1`, `VICTORY_NAN_SCRUB=1`, sanitized `clear_air`, extended bake protection, `MESH_SLOT_MB=32`, pre-warmed `3,195` shaders (0 failures).
+* **Result:** **Sky and reflections 100% clean** (electric-blue/purple NaN artifacts eliminated) and sharp opening cutscenes; `6.17 avg FPS` (max `12.9`), 18.4 minutes continuous (0 crashes/TDRs).
+
+### Boot #26 (Patch v13) -- Sandy Bridge Native Build + `PORT_DESCRIPTORS` + `EMU_INDEXED`
+* **Changes:** Added `-C target-cpu=sandybridge` to `.cargo/config.toml`; enabled `PORT_DESCRIPTORS=1`, `EMU_INDEXED=1`, `EMU_VS_CULL=1`, `EARLY_DEPTH=1`, `LUT_SAMPLER_FIX=1`, `HELPER_PRIORITY=1`, `TITLE_PRIORITY_MAX=0`, `FILL_AHEAD=1`, `BURY_ASYNC=1`, `THIN=1` (4T), `SKIP_CLEAR=1`, and 42 Polaris RT skip hashes.
+* **Result:** `Descriptor Sync` halved (`27.7 -> 11.7-14.3 ms`), `EMU_INDEXED` clean (`3,832 indexed / 0 corner`), `FreeRAM` `2.23-3.34 GB`, SSD `99.2%`, `7.27 avg FPS`. Regressions: ~25-min cold pipeline compile (now cached on disk), pitch-black interiors (caused by skipping `ScreenProbes`), `SKIP_CLEAR=1` artifacts, and `THIN=1` CPU contention (`preparing` `95.7 ms`).
+
+### Boot #27 (Patch v13.2) -- Major Pillar 4 Turning Point (`0.0 ms` GPU Wait)
+* **Changes:** Kept warm Boot #26 shader keys (**0-minute recompile**), restored `ScreenProbes`, reverted `SKIP_CLEAR=0` and `THIN=0`, set `RENDER_SCALE=0.67` + `SHARPEN=0.45`, enabled RX 580 submission pack (`CARD_STEPS=2`, `FILL_TITLE=1`, `INDIRECT_BATCH=2`, `ANISO=4`) + live `VICTORY_SKIP_FILE`.
+* **Result:** **7.49 avg FPS** (`7.5-8.3 FPS` in 3.5k-4.0k draws), **`0.0 ms` GPU wait across 25/25 samples** (`64.6%` GPU busy -> `~11.14 FPS` GPU ceiling), Descriptor Sync **`5.8-6.4 ms` (-78%)**, Heap Buffers **`3.91 ms`**, max spike `146-190 ms`, SSD cache **`99.5%`** (`3.91 ms` HDD lock), `FreeRAM` `2.55-3.01 GB`, 0 crashes/TDRs.
+
+### Boot #28 (Patch v14A) -- 78-Minute Stress Test, `THIN` A/B Rejection & Wave 7 Disassembly
+* **Changes:** A/B tested `THIN=1` (`THIN_THREADS=2`) + `VICTORY_RECOMP_SKIP_SAME=1` + `VICTORY_ISA_PROFILE=1` + `VICTORY_AMBIENT=0.85`.
+* **Result:** **78 minutes continuous (`4,686 s`)** with 0 crashes/TDRs and **`82.77 GB`** saved by SSD cache (`94.2%`). Confirmed `THIN=1` causes `+70 ms` lock contention on `renderer port 6` on 4C/8T (reverted to `THIN=0`), validated `RECOMP_SKIP_SAME=1` (`1.47%` elided), and disassembled **8 open-world VEH hotspots** (`97,267 exc/s` live; 44.9% in 4 generic Wave 7 patterns). See [BOOT27_28_CPU_AUDIT.md](reports/BOOT27_28_CPU_AUDIT.md).

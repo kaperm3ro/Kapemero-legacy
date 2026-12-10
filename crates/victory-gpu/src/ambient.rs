@@ -496,16 +496,23 @@ void clear_air(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h || at.z >= d) return;
     uint2 q = min(uint2((float2(at.xy) + 0.5) / float2(w, h) * float2(PX, PY)), uint2(PX - 1, PY - 1));
     uint at0 = (q.y * PX + q.x) * 3;
-    float3 seen_there = float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w);
+    float3 seen_there = max(float3(points[at0].w, points[at0 + 1].w, points[at0 + 2].w), 0.0);
+    if ((probe & 2u) != 0u && bad3(seen_there)) seen_there = 0.0;
     float far = float(at.z) / float(d);
-    float cap = air * lerp(dot(cells[CELLS].rgb, LUMA), dot(seen_there, LUMA), far);
+    float cap = max(air * lerp(dot(max(cells[CELLS].rgb, 0.0), LUMA), dot(seen_there, LUMA), far), 0.0);
     float3 c = scattered[at];
     if ((probe & 2u) != 0u && bad3(c)) {
         scattered[at] = 0.0;
         return;
     }
+    bool neg = any(c < 0.0);
+    c = max(c, 0.0);
     float has = dot(c, LUMA);
-    if (has > cap) scattered[at] = c * (cap / has);
+    if (has > cap) {
+        scattered[at] = c * (cap / max(has, 1e-6));
+    } else if (neg) {
+        scattered[at] = c;
+    }
 }
 #endif
 
@@ -771,10 +778,12 @@ void clamp_spec(uint3 at : SV_DispatchThreadID) {
     float2 size = float2(width, height);
     int2 p = int2(at.xy);
     float3 c = seen(p, size);
-    if (c.z > 900.0) return;
-
     float3 raw = unpack(target[p]);
     bool bad = is_garbage(raw);
+    if (c.z > 900.0) {
+        if (bad) target[p] = pack(float3(0.0, 0.0, 0.0));
+        return;
+    }
     float3 sp = bad ? float3(0.0, 0.0, 0.0) : raw;
 
     bool direct_stencil = (flags & 1u) != 0u;
