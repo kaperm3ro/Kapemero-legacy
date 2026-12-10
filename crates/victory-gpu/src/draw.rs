@@ -238,8 +238,16 @@ static BAKE_SERVED: AtomicU64 = AtomicU64::new(0);
 /// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
 /// frame listings print it. They draw into a 256x256 corner of 2048x2048
 /// targets and name no texture in a table.
-const BAKE_PIXEL_SHADERS: [&str; 4] =
-    ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+const BAKE_PIXEL_SHADERS: [&str; 6] = [
+    // PS_BakeDecorations_*
+    "c0a7fe77b1862e10",
+    "0d1575a396dfe513",
+    "b7cfd8dda91ebb6b",
+    "280967ad158cee0b",
+    // PS_DecorationBlend_* (cutscene face / skin decoration blends)
+    "fcee612943c008e0",
+    "d126bcae5d5d8d26",
+];
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.

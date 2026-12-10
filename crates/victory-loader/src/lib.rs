@@ -35,6 +35,7 @@ pub(crate) mod publish;
 pub mod recomp;
 pub mod resolution;
 pub mod resolve;
+pub mod stream_budget;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod profile;
 #[cfg(all(windows, feature = "diagnostics"))]

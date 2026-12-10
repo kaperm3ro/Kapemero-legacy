@@ -105,17 +105,21 @@ impl Pending {
         matches!(self.shaders.as_slice(), [only] if only.stage == "compute")
     }
 
+    /// One-time bake / LUT / indirect-light / probe pipelines whose drop would
+    /// leave character skin, LUTs, or lighting broken for the whole session.
+    pub(crate) fn is_critical_bake(&self) -> bool {
+        self.shaders.iter().any(|s| {
+            BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
+                || s.ambient.is_some()
+                || s.probe.is_some()
+        })
+    }
+
     /// Whether dropping this pipeline's draw or dispatch would lose state
     /// persisted across passes/frames (all compute pipelines, screen passes,
     /// indirect-light/probe shaders, and the 12 one-time [`BAKE_PIXEL_SHADERS`]).
     pub(crate) fn lasting(&self) -> bool {
-        self.computes()
-            || self.screen
-            || self.shaders.iter().any(|s| {
-                BAKE_PIXEL_SHADERS.contains(&s.hash.as_str())
-                    || s.ambient.is_some()
-                    || s.probe.is_some()
-            })
+        self.computes() || self.screen || self.is_critical_bake()
     }
 
     pub(super) fn key(&self) -> &str {
@@ -510,6 +514,21 @@ fn lasting_wait_budget() -> Duration {
     })
 }
 
+/// Wait budget for ordinary compute pipelines under [`lasting_pipewait_on`]
+/// (`VICTORY_LASTING_COMPUTE_WAIT_MS`, default 50 ms - avoids 4-11 s gameplay
+/// freezes when a new compute shader compiles on AMD while critical bakes keep
+/// full [`lasting_wait_budget`]).
+fn lasting_compute_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_LASTING_COMPUTE_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(50);
+        Duration::from_millis(millis)
+    })
+}
+
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
     let live = LIVE_WAIT_MS.load(std::sync::atomic::Ordering::Relaxed);
@@ -888,8 +907,12 @@ fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
     let lasting = p.lasting();
     let (slot, budget) = if let Some(nl_budget) = non_lasting_wait_budget() {
-        if lasting {
+        if p.is_critical_bake() {
             (1usize, lasting_wait_budget())
+        } else if screen {
+            (1usize, screen_budget())
+        } else if lasting {
+            (0usize, lasting_compute_wait_budget())
         } else {
             (2usize, nl_budget)
         }

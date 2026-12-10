@@ -231,6 +231,13 @@ fn output_patches(w: u32, h: u32, plane: Option<(u32, u32)>, split: Option<Vec<u
         None => (output_code(w, h), format!("{w}x{h}")),
     };
     patches.push((&OUTPUT, code, label));
+    if let Some(mb) = crate::stream_budget::asked_budget_mb() {
+        patches.push((
+            &crate::stream_budget::STREAM_POOL_SERIES_S,
+            crate::stream_budget::series_s_code(mb),
+            format!("{mb} MiB (Series S pool)"),
+        ));
+    }
     patches
 }
 

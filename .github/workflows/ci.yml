@@ -28,6 +28,9 @@ jobs:
       - name: Run kapemero-isa unit tests
         run: cargo test --release -p kapemero-isa --lib
 
+      - name: Run victory-loader stream_budget unit tests
+        run: cargo test --release -p victory-loader --lib stream_budget
+
       - name: Run kapemero-hdd unit tests
         run: cargo test --release -p kapemero-hdd
 

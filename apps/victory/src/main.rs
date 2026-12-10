@@ -199,10 +199,12 @@ fn apply_preset(preset: Preset) {
                 ("VICTORY_PROCESS_PRIORITY", "normal"),
                 ("VICTORY_TITLE_WATCHDOG", "0"),
                 ("VICTORY_DSTORAGE_HDD_SERIALIZE", "auto"),
+                ("VICTORY_DSTORAGE_WORKERS", "4"),
+                ("VICTORY_DSTORAGE_FILE_READS", "2"),
                 ("VICTORY_HDD_ELEVATOR", "1"),
                 ("VICTORY_HDD_SLAB_MB", "128"),
                 ("VICTORY_BCPACK_CACHE", "1"),
-                ("VICTORY_BCPACK_CACHE_MB", "12288"),
+                ("VICTORY_BCPACK_CACHE_MB", "32768"),
                 ("VICTORY_OUTPUT", "1280x720"),
                 ("VICTORY_RENDER_SCALE", "0.75"),
                 ("VICTORY_UPSCALER", "6"),
@@ -212,15 +214,18 @@ fn apply_preset(preset: Preset) {
                 ("VICTORY_SKIP_STRAND_HAIR", "0"),
                 ("VICTORY_SKIP_WC_LAND", "1"),
                 ("VICTORY_LASTING_PIPEWAIT", "1"),
-                ("VICTORY_LASTING_WAIT_MS", "250"),
-                ("VICTORY_NONLASTING_WAIT_MS", "16"),
-                ("VICTORY_SCREEN_WAIT_MS", "250"),
+                ("VICTORY_LASTING_WAIT_MS", "10000"),
+                ("VICTORY_NONLASTING_WAIT_MS", "24"),
+                ("VICTORY_SCREEN_WAIT_MS", "500"),
                 ("VICTORY_PIPELINE_WORKERS", "4"),
                 ("VICTORY_PIPELINE_LOWEST", "0"),
                 ("VICTORY_PIPELINE_BOOK", "1"),
-                ("VICTORY_STREAM_LOW", "1"),
-                ("VICTORY_AMBIENT", "constant:0.18"),
-                ("VICTORY_FLOOR_GLOSS_FIX", "0"),
+                ("VICTORY_STREAM_LOW", "0"),
+                ("VICTORY_AMBIENT", "0.65"),
+                ("VICTORY_AMBIENT_FLOOR", "0.10"),
+                ("VICTORY_AMBIENT_AIR", "1.0"),
+                ("VICTORY_AMBIENT_FAST", "1"),
+                ("VICTORY_FLOOR_GLOSS_FIX", "1"),
                 ("VICTORY_TITLE_HIGHEST", "-1"),
                 ("VICTORY_FILL_TITLE", "2"),
                 ("VICTORY_DENORMALS", "1"),
@@ -237,16 +242,14 @@ fn apply_preset(preset: Preset) {
                 ("VICTORY_EMU_KEEP_BATCH", "1"),
                 ("VICTORY_MESH_MULTI_EI", "1"),
                 ("VICTORY_MESH_PACKED_IDX", "1"),
-                ("VICTORY_AMBIENT_FAST", "1"),
+                ("VICTORY_MESH_PACKED", "0"),
                 ("VICTORY_INDCLAMP_TARGETED", "1"),
                 ("VICTORY_BUF_BARRIER_TARGETED", "1"),
                 ("VICTORY_CLAMP_FITS", "1"),
                 ("VICTORY_HANG_GUARD", "0"),
-                ("VICTORY_RESIDENCY", "1"),
-                ("VICTORY_RESIDENCY_LIMITED", "1"),
-                ("VICTORY_STAGING_RAM_RESERVE_MB", "2048"),
-                ("VICTORY_WINDOW_CAP_MB", "256"),
-                ("VICTORY_WINDOW_IDLE_MS", "2000"),
+                ("VICTORY_RESIDENCY_PRIORITY", "0"),
+                ("VICTORY_WINDOW_CAP_MB", "384"),
+                ("VICTORY_WINDOW_IDLE_MS", "3000"),
                 ("VICTORY_WINDOW_REUSE", "1"),
                 ("VICTORY_STAGING_LIMITS", "1"),
                 ("VICTORY_TEXTURE_COMPACT", "1"),
@@ -254,11 +257,20 @@ fn apply_preset(preset: Preset) {
                 ("VICTORY_L0_MAX_MB", "512"),
                 ("VICTORY_CARD_BUFFERS_MIN_MB", "1"),
                 ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
-                ("VICTORY_CARD_BUFFERS_MB", "1280"),
+                ("VICTORY_CARD_BUFFERS_MB", "1024"),
                 ("VICTORY_CARD_REHASH_RUNS", "1"),
                 ("VICTORY_CARD_COPY_TRIM", "1"),
                 ("VICTORY_RELAY_COPY", "1"),
-                ("VICTORY_CARD_WINDOWS_MB", "1024"),
+                ("VICTORY_CARD_WINDOWS_MB", "768"),
+                ("VICTORY_STREAM_BUDGET_MB", "3072"),
+                ("VICTORY_HDR_CLAMP", "1"),
+                ("VICTORY_CARD_ROOM_FOR_TARGETS_MB", "1536"),
+                ("VICTORY_TEXTURE_ROOM_PERCENT", "90"),
+                ("VICTORY_POOL_BLOCK_MB", "16"),
+                ("VICTORY_EARLY_TEXTURES_MS", "24"),
+                ("VICTORY_LASTING_COMPUTE_WAIT_MS", "50"),
+                ("VICTORY_JOIN_COPIES", "1"),
+                ("VICTORY_TABLE_SLOT_WORDS", "1"),
             ];
             for (k, v) in defaults {
                 if std::env::var_os(k).is_none() {
@@ -266,6 +278,14 @@ fn apply_preset(preset: Preset) {
                     unsafe {
                         std::env::set_var(k, v);
                     }
+                }
+            }
+            if std::env::var_os("VICTORY_BCPACK_CACHE_DIR").is_none()
+                && std::path::Path::new(r"C:\GTA6_SSD_Cache\stream_cache").is_dir()
+            {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    std::env::set_var("VICTORY_BCPACK_CACHE_DIR", r"C:\GTA6_SSD_Cache\stream_cache");
                 }
             }
         }
