@@ -398,6 +398,89 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
     }
 }
 
+/// Parses `VICTORY_ALLOC_WATCHED_KB`: threshold in KiB above which
+/// [`XMemAllocDefault`] allocates from write-watched virtual memory below 2^40
+/// instead of the host heap (default `1024` KiB = 1 MiB for 16 GB RAM hosts;
+/// `0` disables). Adapted from ReVIctory@dd307da3 and port-gellhorn@4a31468c.
+fn watched_from_text(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1024)
+        .saturating_mul(1024)
+}
+
+fn watched_from() -> usize {
+    static FROM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        let bytes = watched_from_text(std::env::var("VICTORY_ALLOC_WATCHED_KB").ok().as_deref());
+        tracing::info!(
+            threshold_kb = bytes / 1024,
+            "xmem: large XMemAllocDefault blocks from write-watched memory (VICTORY_ALLOC_WATCHED_KB)"
+        );
+        bytes
+    })
+}
+
+/// Blocks [`XMemAllocDefault`] allocated from write-watched virtual memory.
+static WATCHED_BLOCKS: Mutex<std::collections::BTreeSet<usize>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// Allocates a single write-watched block below 2^40 and tracks it in [`WATCHED_BLOCKS`].
+fn alloc_watched(size: usize, align: usize) -> *mut c_void {
+    let pages = if align > PAGE { PAGES_2M } else { 0 };
+    let at = XMemVirtualAlloc(
+        std::ptr::null_mut(),
+        size,
+        MEM_RESERVE | MEM_COMMIT | pages,
+        GRAPHICS,
+        PAGE_READWRITE,
+    );
+    if !at.is_null() {
+        WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).insert(at as usize);
+    }
+    at
+}
+
+/// Releases `address` if it was tracked in [`WATCHED_BLOCKS`].
+fn free_watched(address: *mut c_void) -> bool {
+    if !(address as usize).is_multiple_of(PAGE) {
+        return false;
+    }
+    if WATCHED_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).remove(&(address as usize)) {
+        title_virtual_free(address, 0, MEM_RELEASE);
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod watched_alloc_tests {
+    use super::*;
+
+    #[test]
+    fn watched_threshold_defaults_to_1024_kib_and_zero_disables() {
+        assert_eq!(watched_from_text(None), 1024 * 1024);
+        assert_eq!(watched_from_text(Some("0")), 0);
+        assert_eq!(watched_from_text(Some("512")), 512 * 1024);
+        assert_eq!(watched_from_text(Some(" 2048 ")), 2048 * 1024);
+        assert_eq!(watched_from_text(Some("invalid")), 1024 * 1024);
+    }
+
+    #[test]
+    fn watched_alloc_and_free_round_trip() {
+        let ptr = alloc_watched(MIB, 64);
+        assert!(!ptr.is_null(), "alloc_watched must return a valid block");
+        assert_eq!((ptr as usize) % PAGE, 0);
+        assert!((ptr as usize) < (1usize << 40), "must lie below 2^40");
+        // SAFETY: freshly allocated 1 MiB PAGE_READWRITE block.
+        unsafe {
+            ptr.cast::<u8>().write(0x5A);
+            assert_eq!(ptr.cast::<u8>().read(), 0x5A);
+        }
+        assert!(free_watched(ptr));
+        assert!(!free_watched(ptr));
+    }
+}
+
 /// The system allocator behind [`XMemAlloc`].
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     if attributes & ALLOC_32BIT != 0 {
@@ -412,6 +495,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // Large blocks from write-watched memory below 2^40 (`watched_from`).
+    let from = watched_from();
+    let align = layout.align();
+    if from != 0 && size >= from && align <= 2 * MIB {
+        let at = alloc_watched(size, align);
+        if !at.is_null() {
+            return at;
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -443,6 +535,9 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
             VirtualFree(address, 0, MEM_RELEASE);
+            return;
+        }
+        if free_watched(address) {
             return;
         }
         let user = address.cast::<u8>();
