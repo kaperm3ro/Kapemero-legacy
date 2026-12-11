@@ -792,6 +792,8 @@ fn wake_decoder() {
                     // SAFETY: this thread's own priority.
                     unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
                 }
+                // Windows' Pro Audio MMCSS class (adapted from ReVIctory@dd307da3, LARP #654); reverted on exit.
+                let _class = crate::audio_class::join();
                 loop {
                     DECODER_AWAKE.store(false, std::sync::atomic::Ordering::Release);
                     if !victory_gpu::audio_enabled() {
