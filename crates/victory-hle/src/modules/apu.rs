@@ -31,8 +31,10 @@ const INVALID_STREAM: HRESULT = 0x8AC8_1003_u32 as i32;
 const ALREADY_ACTIVE: HRESULT = 0x8AC8_1005_u32 as i32;
 const BAD_PACKET: HRESULT = 0x8AC8_1008_u32 as i32;
 
-/// Processing kinds; only plain decoding is implemented.
+/// Processing kinds: plain Opus decode, Opus decode + pitch SRC, and PCM pitch SRC.
 const DECODE_OPUS: u32 = 1;
+const DECODE_CONVERT_OPUS: u32 = 2;
+const CONVERT_PCM: u32 = 3;
 
 const ACTIVATE: u32 = 1;
 const DEACTIVATE: u32 = 2;
@@ -125,13 +127,22 @@ pub struct Connection {
     memory: *mut u8,
     layout: Layout,
     event: HANDLE,
+    process: u32,
     options: u32,
     per_stream: u32,
     state: Mutex<State>,
 }
 
+struct Stream {
+    decoder: Option<OpusDecoder>,
+    channels: usize,
+    pitch: f32,
+    prev: [f32; 2],
+    phase: f64,
+}
+
 struct State {
-    streams: Vec<Option<OpusDecoder>>,
+    streams: Vec<Option<Stream>>,
     /// Results not yet dequeued, per stream.
     queued: Vec<u32>,
     results: VecDeque<ApuResult>,
@@ -159,16 +170,14 @@ pub extern "system" fn XApuConnect(
     {
         return E_INVALIDARG;
     }
-    if input.process != DECODE_OPUS {
-        // shortcut: rate conversion (decode-convert, PCM convert) is not
-        // implemented; add a resampler if a title connects for it.
+    if !matches!(input.process, DECODE_OPUS | DECODE_CONVERT_OPUS | CONVERT_PCM) {
         tracing::warn!(
             process = input.process,
             "audio decoder: processing kind not implemented"
         );
         return E_NOTIMPL;
     }
-    if input.frames_per_output != 0 {
+    if input.process == DECODE_OPUS && input.frames_per_output != 0 {
         return E_INVALIDARG;
     }
     let Ok(layout) = Layout::from_size_align(input.memory as usize, 16) else {
@@ -193,8 +202,10 @@ pub extern "system" fn XApuConnect(
     };
     let streams = input.streams as usize;
     tracing::info!(
+        process = input.process,
         streams,
         memory = input.memory,
+        frames_per_output = input.frames_per_output,
         options = input.options,
         "audio decoder connected"
     );
@@ -202,6 +213,7 @@ pub extern "system" fn XApuConnect(
         memory,
         layout,
         event,
+        process: input.process,
         options: input.options,
         per_stream: input.commands_per_stream,
         state: Mutex::new(State {
@@ -269,38 +281,64 @@ pub extern "system" fn XApuEnqueueCommand(
         input_length: 0,
         input: std::ptr::null(),
     };
-    let decoder = &mut state.streams[stream];
+    let slot = &mut state.streams[stream];
     match id.kind {
         ACTIVATE => {
             // SAFETY: an activate command is this struct.
-            let channels = unsafe { command.cast::<Activate>().read_unaligned() }.channels;
-            tracing::debug!(stream, channels, "Opus stream activated");
-            result.error = if decoder.is_some() {
+            let act = unsafe { command.cast::<Activate>().read_unaligned() };
+            let channels = act.channels;
+            let pitch = if act.start_pitch.is_finite() && act.start_pitch > 0.0 {
+                act.start_pitch.clamp(0.0625, 16.0)
+            } else {
+                1.0
+            };
+            tracing::debug!(process = connection.process, stream, channels, pitch, "APU stream activated");
+            result.pitch = pitch;
+            result.error = if slot.is_some() {
                 ALREADY_ACTIVE
             } else if !(1..=2).contains(&channels) {
                 E_INVALIDARG
+            } else if connection.process == CONVERT_PCM {
+                *slot = Some(Stream {
+                    decoder: None,
+                    channels: channels as usize,
+                    pitch,
+                    prev: [0.0; 2],
+                    phase: 0.0,
+                });
+                S_OK
             } else {
                 match OpusDecoder::new(48_000, channels as usize) {
                     Ok(d) => {
-                        *decoder = Some(d);
+                        *slot = Some(Stream {
+                            decoder: Some(d),
+                            channels: channels as usize,
+                            pitch,
+                            prev: [0.0; 2],
+                            phase: 0.0,
+                        });
                         S_OK
                     }
                     Err(_) => E_INVALIDARG,
                 }
             };
         }
-        DEACTIVATE => *decoder = None,
+        DEACTIVATE => *slot = None,
         RESET => {
-            if let Some(d) = decoder {
-                let _ = d.reset_state();
+            if let Some(s) = slot {
+                if let Some(d) = &mut s.decoder {
+                    let _ = d.reset_state();
+                }
+                s.prev = [0.0; 2];
+                s.phase = 0.0;
             }
         }
         NOTIFY => {}
         PROCESS => {
             // SAFETY: a process command is this struct.
             let command = unsafe { command.cast::<Process>().read_unaligned() };
-            match decoder {
-                Some(d) => process(d, connection.options, &command, &mut result),
+            match slot {
+                Some(s) => process_stream(connection.process, s, connection.options, &command, &mut result),
                 None => result.error = INVALID_STREAM,
             }
         }
@@ -340,6 +378,168 @@ fn opus_packet_samples(packet: &[u8]) -> usize {
     frame_samples.saturating_mul(num_frames).min(MAX_FRAMES)
 }
 
+fn write_pcm_out(output: *mut u8, options: u32, channels: usize, samples: &[f32]) -> usize {
+    let frames = samples.len() / channels;
+    let bytes = frames * channels * 4;
+    if bytes == 0 {
+        return 0;
+    }
+    // SAFETY: caller bounded `bytes <= output_length` and checked `output` non-null.
+    let out = unsafe { std::slice::from_raw_parts_mut(output, bytes) };
+    if options & DEINTERLEAVED_OUTPUT != 0 && channels == 2 {
+        let (left, right) = out.split_at_mut(frames * 4);
+        let (left, _) = left.as_chunks_mut::<4>();
+        let (right, _) = right.as_chunks_mut::<4>();
+        for (i, frame) in samples.as_chunks::<2>().0.iter().enumerate() {
+            left[i] = frame[0].to_le_bytes();
+            right[i] = frame[1].to_le_bytes();
+        }
+    } else {
+        for (dst, &sample) in out.as_chunks_mut::<4>().0.iter_mut().zip(samples) {
+            *dst = sample.to_le_bytes();
+        }
+    }
+    bytes
+}
+
+fn resample_write(stream: &mut Stream, options: u32, command: &Process, kept: &[f32], result: &mut ApuResult) {
+    let channels = stream.channels;
+    let max_out = command.output_length as usize / (4 * channels);
+    let in_frames = kept.len() / channels;
+    let target = if command.target_pitch.is_finite() && command.target_pitch > 0.0 {
+        command.target_pitch.clamp(0.0625, 16.0)
+    } else {
+        stream.pitch
+    };
+    let ramp = if command.pitch_ramp.is_finite() && command.pitch_ramp > 0.0 {
+        command.pitch_ramp
+    } else {
+        0.0
+    };
+    let mut pitch = if stream.pitch.is_finite() && stream.pitch > 0.0 { stream.pitch } else { 1.0 };
+    if in_frames == 0 || max_out == 0 {
+        result.frames = 0;
+        result.output_length = 0;
+        result.pitch = pitch;
+        return;
+    }
+    let mut pos = stream.phase;
+    let mut out_pcm = Vec::with_capacity(max_out.min(MAX_FRAMES * 2) * channels);
+    let mut out_frames = 0usize;
+    let limit = in_frames as f64;
+    while pos < limit && out_frames < max_out {
+        let i0 = pos.floor() as isize;
+        let frac = (pos - i0 as f64) as f32;
+        for ch in 0..channels {
+            let s0 = if i0 < 0 {
+                stream.prev[ch]
+            } else {
+                kept[(i0 as usize).min(in_frames - 1) * channels + ch]
+            };
+            let i1 = (i0 + 1).clamp(0, (in_frames - 1) as isize) as usize;
+            let s1 = kept[i1 * channels + ch];
+            out_pcm.push(s0 + (s1 - s0) * frac);
+        }
+        out_frames += 1;
+        pos += f64::from(pitch);
+        if ramp > 0.0 && (pitch - target).abs() > 1e-6 {
+            if pitch < target {
+                pitch = (pitch + ramp).min(target);
+            } else {
+                pitch = (pitch - ramp).max(target);
+            }
+        }
+    }
+    for ch in 0..channels {
+        stream.prev[ch] = kept[(in_frames - 1) * channels + ch];
+    }
+    stream.phase = (pos - limit).clamp(0.0, 1.0);
+    stream.pitch = pitch;
+    let bytes = write_pcm_out(command.output, options, channels, &out_pcm);
+    result.frames = out_frames as u32;
+    result.output_length = bytes as u32;
+    result.pitch = pitch;
+}
+
+fn process_stream(kind: u32, stream: &mut Stream, options: u32, command: &Process, result: &mut ApuResult) {
+    if kind == DECODE_OPUS {
+        if let Some(d) = &mut stream.decoder {
+            process(d, options, command, result);
+        } else {
+            result.error = INVALID_STREAM;
+        }
+        return;
+    }
+    let channels = stream.channels;
+    let (input, input_length) = (command.input, command.input_length);
+    let (output, output_length) = (command.output, command.output_length);
+    result.input = input;
+    result.input_length = input_length;
+    result.output = output;
+    if input.is_null() || output.is_null() || input_length == 0 {
+        result.error = E_INVALIDARG;
+        return;
+    }
+    // SAFETY: title packet/PCM buffer in its connection memory.
+    let raw = unsafe { std::slice::from_raw_parts(input, input_length as usize) };
+    if kind == CONVERT_PCM {
+        let total_frames = raw.len() / (4 * channels);
+        let first = (command.first_frame as usize).min(total_frames);
+        let avail = total_frames - first;
+        let want = if command.frame_count == 0 { avail } else { avail.min(command.frame_count as usize) };
+        if !victory_gpu::audio_enabled() {
+            let out_frames = want.min(output_length as usize / (4 * channels));
+            let bytes = out_frames * channels * 4;
+            if bytes > 0 {
+                unsafe { std::slice::from_raw_parts_mut(output, bytes) }.fill(0);
+            }
+            result.frames = out_frames as u32;
+            result.output_length = bytes as u32;
+            result.pitch = stream.pitch;
+            return;
+        }
+        let slice = &raw[first * channels * 4..(first + want) * channels * 4];
+        let mut pcm = Vec::with_capacity(want * channels);
+        for chunk in slice.as_chunks::<4>().0 {
+            pcm.push(f32::from_le_bytes(*chunk));
+        }
+        resample_write(stream, options, command, &pcm, result);
+        return;
+    }
+    // DECODE_CONVERT_OPUS
+    if !victory_gpu::audio_enabled() {
+        let decoded = opus_packet_samples(raw);
+        let first = (command.first_frame as usize).min(decoded);
+        let avail = decoded - first;
+        let want = if command.frame_count == 0 { avail } else { avail.min(command.frame_count as usize) };
+        let out_frames = want.min(output_length as usize / (4 * channels));
+        let bytes = out_frames * channels * 4;
+        if bytes > 0 {
+            unsafe { std::slice::from_raw_parts_mut(output, bytes) }.fill(0);
+        }
+        result.frames = out_frames as u32;
+        result.output_length = bytes as u32;
+        result.pitch = stream.pitch;
+        return;
+    }
+    let Some(decoder) = &mut stream.decoder else {
+        result.error = INVALID_STREAM;
+        return;
+    };
+    let mut pcm = vec![0f32; MAX_FRAMES * channels];
+    let decoded = match decoder.decode(raw, MAX_FRAMES, &mut pcm) {
+        Ok(n) => n,
+        Err(_) => {
+            result.error = BAD_PACKET;
+            return;
+        }
+    };
+    let first = (command.first_frame as usize).min(decoded);
+    let avail = decoded - first;
+    let want = if command.frame_count == 0 { avail } else { avail.min(command.frame_count as usize) };
+    let kept = &pcm[first * channels..(first + want) * channels];
+    resample_write(stream, options, command, kept, result);
+}
 /// Decodes one packet into the command's output buffer, keeping the frames
 /// from `first_frame` on, at most `frame_count` of them.
 fn process(decoder: &mut OpusDecoder, options: u32, command: &Process, result: &mut ApuResult) {

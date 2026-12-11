@@ -1015,8 +1015,6 @@ pub(crate) fn open_batch(
         {
             let raw = windows::core::Interface::as_raw(b_res) as usize;
             if !seen_raw[..seen_n].contains(&raw) {
-                seen_raw[seen_n] = raw;
-                seen_n += 1;
                 target_bufs.push(b_res);
             }
         }

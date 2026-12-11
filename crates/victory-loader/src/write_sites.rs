@@ -113,9 +113,6 @@ fn vector_stub(code: &[u8], at: usize, stub: usize) -> Option<(usize, Vec<u8>)> 
         return None;
     }
     let long = third & 4;
-    if !std::is_x86_feature_detected!("avx2") {
-        return None;
-    }
     let rest = address(code.get(op_at + 2..)?, modrm, xb & 0x20 == 0)?;
     let len = op_at + 2 + rest;
     if len < 5 {
@@ -422,8 +419,9 @@ mod tests {
                 let second = place + 0x2000;
                 std::ptr::copy_nonoverlapping(code.as_ptr(), place as *mut u8, code.len());
                 std::ptr::copy_nonoverlapping(code.as_ptr(), second as *mut u8, code.len());
-                assert_eq!(apply("t.dll", second, 0x2000, &format!("t.dll {at:x}")), usize::from(size != 0), "{store:x?}");
-                if size == 0 {
+                let expect = usize::from(size != 0 && (size < 32 || std::arch::is_x86_feature_detected!("avx2")));
+                assert_eq!(apply("t.dll", second, 0x2000, &format!("t.dll {at:x}")), expect, "{store:x?}");
+                if expect == 0 {
                     continue;
                 }
                 let (plain, changed): (F, F) = (std::mem::transmute::<usize, F>(place), std::mem::transmute::<usize, F>(second));

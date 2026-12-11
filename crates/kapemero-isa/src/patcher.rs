@@ -310,6 +310,20 @@ pub fn simulate_pe_rewrite(pe: &[u8]) -> anyhow::Result<RewriteStats> {
                     pending_fused.push((instr.next_ip(), kind));
                     continue;
                 }
+                if !next_i.is_invalid()
+                    && 4 + nlen >= 5
+                    && 4 + nlen <= 15
+                    && rel + 4 + nlen <= code.len()
+                    && next_i.flow_control() == FlowControl::UnconditionalBranch
+                    && next_i.mnemonic() == Mnemonic::Jmp
+                    && matches!(next_i.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16)
+                    && let Some(kind) = codecave::classify_lzcnt_tzcnt_4b(&instr)
+                {
+                    let _ = dec.decode();
+                    record_branch_target(&next_i, &mut branch_targets);
+                    pending_fused.push((instr.next_ip(), kind));
+                    continue;
+                }
                 stats.silent_trapped += 1;
             } else if len == 4 && rel + 4 < code.len() && let Some(kind) = codecave::classify_lower_4b(&instr) {
                 let mut peek = Decoder::with_ip(
@@ -560,6 +574,34 @@ pub unsafe fn patch_mapped_image(base: usize) -> anyhow::Result<RewriteStats> {
                         is_silent: true,
                         extra_bytes,
                         extra_len: nlen,
+                        extra_kind: None,
+                    });
+                    continue;
+                }
+                if !next_i.is_invalid()
+                    && 4 + nlen >= 5
+                    && 4 + nlen <= 15
+                    && rel + 4 + nlen <= code.len()
+                    && next_i.flow_control() == FlowControl::UnconditionalBranch
+                    && next_i.mnemonic() == Mnemonic::Jmp
+                    && matches!(next_i.op0_kind(), OpKind::NearBranch64 | OpKind::NearBranch32 | OpKind::NearBranch16)
+                    && let Some(kind) = codecave::classify_lzcnt_tzcnt_4b(&instr)
+                {
+                    let _ = dec.decode();
+                    record_branch_target(&next_i, &mut branch_targets);
+                    let mut orig_lzcnt = [0u8; 15];
+                    orig_lzcnt[..4].copy_from_slice(raw);
+                    pending_fused.push(PendingFused {
+                        rel,
+                        va: instr.ip(),
+                        mid_va: instr.next_ip(),
+                        next_va: next_i.near_branch_target(),
+                        total_len: 4 + nlen,
+                        kind,
+                        orig_lzcnt,
+                        is_silent: true,
+                        extra_bytes: [0u8; 15],
+                        extra_len: 0,
                         extra_kind: None,
                     });
                     continue;

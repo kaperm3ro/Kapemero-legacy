@@ -166,6 +166,7 @@ pub enum LowerKind {
     Bextr { dst: u8, src: u8, ctrl: u8, w64: bool },
     BextrMem { dst: u8, mem: MemOp, ctrl: u8, w64: bool },
     Bzhi { dst: u8, src: u8, idx: u8, w64: bool },
+    BzhiMem { dst: u8, mem: MemOp, idx: u8, w64: bool },
     Blsi { dst: u8, src: u8, w64: bool },
     Blsr { dst: u8, src: u8, w64: bool },
     Blsmsk { dst: u8, src: u8, w64: bool },
@@ -239,6 +240,7 @@ impl LowerKind {
             LowerKind::Bextr { .. } => "cave:bextr",
             LowerKind::BextrMem { .. } => "cave:bextr[m]",
             LowerKind::Bzhi { .. } => "cave:bzhi",
+            LowerKind::BzhiMem { .. } => "cave:bzhi[m]",
             LowerKind::Blsi { .. } => "cave:blsi",
             LowerKind::Blsr { .. } => "cave:blsr",
             LowerKind::Blsmsk { .. } => "cave:blsmsk",
@@ -316,6 +318,32 @@ fn extract_safe_mem(instr: &Instruction) -> Option<MemOp> {
     })
 }
 
+fn extract_safe_or_rsp_mem(instr: &Instruction, max_stack_adj: i64) -> Option<MemOp> {
+    if instr.segment_prefix() != Register::None {
+        return None;
+    }
+    let base = instr.memory_base();
+    let index = instr.memory_index();
+    if base == Register::RSP {
+        if index != Register::None && (index == Register::RSP || index.size() != 8) {
+            return None;
+        }
+        let disp = instr.memory_displacement64() as i64;
+        let adj = disp.checked_add(max_stack_adj)?;
+        if i32::try_from(disp).is_ok() && i32::try_from(adj).is_ok() {
+            return Some(MemOp {
+                base: Register::RSP,
+                index,
+                scale: instr.memory_index_scale(),
+                disp,
+                displ_size: if (-128..=127).contains(&disp) { 1 } else { 8 },
+            });
+        }
+        return None;
+    }
+    extract_safe_mem(instr)
+}
+
 fn extract_fma_mem(instr: &Instruction, max_stack_adj: i64) -> Option<FmaSrc> {
     if instr.segment_prefix() != Register::None {
         return None;
@@ -323,23 +351,7 @@ fn extract_fma_mem(instr: &Instruction, max_stack_adj: i64) -> Option<FmaSrc> {
     if instr.is_ip_rel_memory_operand() {
         return Some(FmaSrc::RipRel(instr.ip_rel_memory_address()));
     }
-    let base = instr.memory_base();
-    let index = instr.memory_index();
-    if base == Register::RSP && index == Register::None {
-        let disp = instr.memory_displacement64() as i64;
-        let adj = disp.checked_add(max_stack_adj)?;
-        if i32::try_from(disp).is_ok() && i32::try_from(adj).is_ok() {
-            return Some(FmaSrc::Mem(MemOp {
-                base: Register::RSP,
-                index: Register::None,
-                scale: 1,
-                disp,
-                displ_size: if (-128..=127).contains(&disp) { 1 } else { 8 },
-            }));
-        }
-        return None;
-    }
-    extract_safe_mem(instr).map(FmaSrc::Mem)
+    extract_safe_or_rsp_mem(instr, max_stack_adj).map(FmaSrc::Mem)
 }
 
 fn mem_to_operand(mem: MemOp) -> MemoryOperand {
@@ -1238,8 +1250,14 @@ pub fn classify_lower(instr: &Instruction) -> Option<LowerKind> {
                     return Some(LowerKind::Shift { ext, dst, src, cnt, w64 });
                 }
                 OpKind::Memory => {
-                    let mem = extract_safe_mem(instr)?;
-                    try_encode_load_mem(0, mem, w64)?;
+                    let stack_adj: i64 = if dst != REG_RCX { 24 } else { 16 };
+                    let mem = extract_safe_or_rsp_mem(instr, stack_adj)?;
+                    let mut test_m = mem;
+                    if test_m.base == Register::RSP {
+                        test_m.disp += stack_adj;
+                        test_m.displ_size = if (-128..=127).contains(&test_m.disp) { 1 } else { 8 };
+                    }
+                    try_encode_load_mem(0, test_m, w64)?;
                     return Some(LowerKind::ShiftMem { ext, dst, mem, cnt, w64 });
                 }
                 _ => return None,
@@ -1271,19 +1289,35 @@ pub fn classify_lower(instr: &Instruction) -> Option<LowerKind> {
             }
         }
         Mnemonic::Bzhi => {
-            if instr.op0_kind() != OpKind::Register
-                || instr.op1_kind() != OpKind::Register
-                || instr.op2_kind() != OpKind::Register
-            {
+            if instr.op0_kind() != OpKind::Register || instr.op2_kind() != OpKind::Register {
                 return None;
             }
             let (dst, w64) = gpr_info(instr.op0_register())?;
-            let (src, w1) = gpr_info(instr.op1_register())?;
             let (idx, w2) = gpr_info(instr.op2_register())?;
-            if w64 != w1 || w64 != w2 {
+            if w64 != w2 {
                 return None;
             }
-            return Some(LowerKind::Bzhi { dst, src, idx, w64 });
+            match instr.op1_kind() {
+                OpKind::Register => {
+                    let (src, w1) = gpr_info(instr.op1_register())?;
+                    if w64 != w1 {
+                        return None;
+                    }
+                    return Some(LowerKind::Bzhi { dst, src, idx, w64 });
+                }
+                OpKind::Memory => {
+                    let stack_adj: i64 = if dst != REG_RCX { 24 } else { 16 };
+                    let mem = extract_safe_or_rsp_mem(instr, stack_adj)?;
+                    let mut test_m = mem;
+                    if test_m.base == Register::RSP {
+                        test_m.disp += stack_adj;
+                        test_m.displ_size = if (-128..=127).contains(&test_m.disp) { 1 } else { 8 };
+                    }
+                    try_encode_load_mem(0, test_m, w64)?;
+                    return Some(LowerKind::BzhiMem { dst, mem, idx, w64 });
+                }
+                _ => return None,
+            }
         }
         Mnemonic::Blsi | Mnemonic::Blsr | Mnemonic::Blsmsk | Mnemonic::Lzcnt | Mnemonic::Tzcnt => {
             if instr.op0_kind() != OpKind::Register || instr.op1_kind() != OpKind::Register {
@@ -2551,11 +2585,16 @@ pub fn emit_stub_body(kind: LowerKind, buf: &mut Vec<u8>) {
 
         LowerKind::ShiftMem { ext, dst, mem, cnt, w64 } => {
             buf.push(0x9C);
+            let mut m = mem;
             if dst != REG_RCX {
-                let tmp = pick_scratch(&[dst, cnt]);
+                if m.base == Register::RSP {
+                    m.disp += 24;
+                    m.displ_size = if (-128..=127).contains(&m.disp) { 1 } else { 8 };
+                }
+                let tmp = pick_scratch(&[dst, cnt, REG_RCX]);
                 emit_push(buf, REG_RCX);
                 emit_push(buf, tmp);
-                emit_load_mem(buf, tmp, mem, w64);
+                emit_load_mem(buf, tmp, m, w64);
                 if cnt != REG_RCX {
                     emit_mov(buf, REG_RCX, cnt, false);
                 }
@@ -2564,9 +2603,13 @@ pub fn emit_stub_body(kind: LowerKind, buf: &mut Vec<u8>) {
                 emit_pop(buf, tmp);
                 emit_pop(buf, REG_RCX);
             } else {
-                let tmp = pick_scratch(&[cnt]);
+                if m.base == Register::RSP {
+                    m.disp += 16;
+                    m.displ_size = if (-128..=127).contains(&m.disp) { 1 } else { 8 };
+                }
+                let tmp = pick_scratch(&[dst, cnt, REG_RCX]);
                 emit_push(buf, tmp);
-                emit_load_mem(buf, tmp, mem, w64);
+                emit_load_mem(buf, tmp, m, w64);
                 if cnt != REG_RCX {
                     emit_mov(buf, REG_RCX, cnt, false);
                 }
@@ -2636,6 +2679,57 @@ pub fn emit_stub_body(kind: LowerKind, buf: &mut Vec<u8>) {
             emit_push(buf, val);
 
             emit_mov(buf, val, src, w64);
+            if idx != REG_RCX {
+                emit_mov(buf, REG_RCX, idx, false);
+            }
+            buf.extend_from_slice(&[0x0F, 0xB6, 0xC9]);
+            let width: u8 = if w64 { 64 } else { 32 };
+            emit_alu_imm8(buf, 7, REG_RCX, width, false);
+
+            let jae_pos = buf.len();
+            buf.extend_from_slice(&[0x73, 0x00]);
+
+            emit_mov_imm32(buf, tmp, 1);
+            emit_shift_cl(buf, 4, tmp, w64);
+            emit_unary(buf, 0xFF, 1, tmp, w64);
+            emit_alu_rr(buf, 0x21, tmp, val, w64);
+
+            let jmp_done = buf.len();
+            buf.extend_from_slice(&[0xEB, 0x00]);
+
+            let ge_target = buf.len();
+            buf[jae_pos + 1] = (ge_target - (jae_pos + 2)) as u8;
+            emit_mov(buf, tmp, val, true);
+            emit_alu_rr(buf, 0x85, tmp, tmp, w64);
+            buf.push(0xF9);
+
+            let done_target = buf.len();
+            buf[jmp_done + 1] = (done_target - (jmp_done + 2)) as u8;
+            emit_mov(buf, dst, tmp, true);
+            emit_pop(buf, val);
+            emit_pop(buf, tmp);
+            if save_rcx {
+                emit_pop(buf, REG_RCX);
+            }
+        }
+
+        LowerKind::BzhiMem { dst, mem, idx, w64 } => {
+            let tmp = pick_scratch(&[dst, idx, REG_RCX]);
+            let val = pick_scratch(&[dst, idx, REG_RCX, tmp]);
+            let save_rcx = dst != REG_RCX;
+            let stack_adj: i64 = if save_rcx { 24 } else { 16 };
+            if save_rcx {
+                emit_push(buf, REG_RCX);
+            }
+            emit_push(buf, tmp);
+            emit_push(buf, val);
+
+            let mut m = mem;
+            if m.base == Register::RSP {
+                m.disp += stack_adj;
+                m.displ_size = if (-128..=127).contains(&m.disp) { 1 } else { 8 };
+            }
+            emit_load_mem(buf, val, m, w64);
             if idx != REG_RCX {
                 emit_mov(buf, REG_RCX, idx, false);
             }
@@ -4073,5 +4167,103 @@ mod pilar4_cave_tests {
             VirtualFree(ptr, 0, MEM_RELEASE);
         }
         assert_eq!(out, [11, 9, 33, 9, 9, 66, 77, 9]);
+    }
+
+    #[test]
+    fn test_ultra_v15_wave7_boot28_hot_sites_on_silicon() {
+        // 1. +0x2e6b8e8: vfmadd213ss xmm0, xmm2, [rsp+rcx+60h]
+        let raw_fma = [0xC4u8, 0xE2, 0x69, 0xA9, 0x44, 0x0C, 0x60];
+        let mut df = iced_x86::Decoder::with_ip(64, &raw_fma, 0x142E6B8E8, iced_x86::DecoderOptions::NONE);
+        let kf = classify_lower(&df.decode()).expect("FMA3 [rsp+rcx+60h] must lower");
+        let mut fn_fma = Vec::new();
+        fn_fma.extend_from_slice(&[0x48, 0x83, 0xEC, 0x78]); // sub rsp, 0x78
+        fn_fma.extend_from_slice(&[0xC7, 0x44, 0x24, 0x68, 0x00, 0x00, 0xA0, 0x40]); // mov dword [rsp+0x68], 5.0f
+        fn_fma.extend_from_slice(&[0xB9, 0x08, 0x00, 0x00, 0x00]); // mov ecx, 8
+        emit_stub_body(kf, &mut fn_fma);
+        fn_fma.extend_from_slice(&[0x48, 0x83, 0xC4, 0x78, 0xC3]); // add rsp, 0x78; ret
+        let fma_res = unsafe {
+            let ptr = alloc_rwx(&fn_fma);
+            let f: extern "win64" fn(f32, f32, f32) -> f32 = std::mem::transmute(ptr);
+            let r = f(2.0f32, 0.0f32, 3.0f32);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            r
+        };
+        assert!((fma_res - 11.0f32).abs() < 1e-6, "vfmadd213ss [rsp+rcx+60h] got {fma_res}");
+
+        // 2a. +0x4f6a0db: shrx ecx, [rsp+38h], edx (dst == RCX)
+        let raw_sh1 = [0xC4u8, 0xE2, 0x6B, 0xF7, 0x4C, 0x24, 0x38];
+        let mut ds1 = iced_x86::Decoder::with_ip(64, &raw_sh1, 0x144F6A0DB, iced_x86::DecoderOptions::NONE);
+        let ks1 = classify_lower(&ds1.decode()).expect("shrx ecx, [rsp+38h], edx must lower");
+        let mut fn_sh1 = Vec::new();
+        fn_sh1.extend_from_slice(&[0x48, 0x83, 0xEC, 0x58]); // sub rsp, 0x58
+        fn_sh1.extend_from_slice(&[0x89, 0x4C, 0x24, 0x38]); // mov [rsp+0x38], ecx
+        fn_sh1.extend_from_slice(&[0x31, 0xC9]);             // xor ecx, ecx
+        emit_stub_body(ks1, &mut fn_sh1);
+        fn_sh1.extend_from_slice(&[0x89, 0xC8, 0x48, 0x83, 0xC4, 0x58, 0xC3]); // mov eax, ecx; add rsp, 0x58; ret
+        let sh1_res = unsafe {
+            let ptr = alloc_rwx(&fn_sh1);
+            let f: extern "win64" fn(u32, u32) -> u32 = std::mem::transmute(ptr);
+            let r = f(0xF0F0_1234, 4);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            r
+        };
+        assert_eq!(sh1_res, 0x0F0F_0123);
+
+        // 2b. +0x4f6a0e2: shrx eax, [rsp+40h], edx (dst != RCX)
+        let raw_sh2 = [0xC4u8, 0xE2, 0x6B, 0xF7, 0x44, 0x24, 0x40];
+        let mut ds2 = iced_x86::Decoder::with_ip(64, &raw_sh2, 0x144F6A0E2, iced_x86::DecoderOptions::NONE);
+        let ks2 = classify_lower(&ds2.decode()).expect("shrx eax, [rsp+40h], edx must lower");
+        let mut fn_sh2 = Vec::new();
+        fn_sh2.extend_from_slice(&[0x48, 0x83, 0xEC, 0x58]);
+        fn_sh2.extend_from_slice(&[0x89, 0x4C, 0x24, 0x40]);
+        emit_stub_body(ks2, &mut fn_sh2);
+        fn_sh2.extend_from_slice(&[0x48, 0x83, 0xC4, 0x58, 0xC3]);
+        let sh2_res = unsafe {
+            let ptr = alloc_rwx(&fn_sh2);
+            let f: extern "win64" fn(u32, u32) -> u32 = std::mem::transmute(ptr);
+            let r = f(0xABCD_0000, 8);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            r
+        };
+        assert_eq!(sh2_res, 0x00AB_CD00);
+
+        // 3a. +0x55ceb14: bzhi rax, [rcx+rax*8], rdx (dst == index)
+        let raw_bz1 = [0xC4u8, 0xE2, 0xE8, 0xF5, 0x04, 0xC1];
+        let mut db1 = iced_x86::Decoder::with_ip(64, &raw_bz1, 0x1455CEB14, iced_x86::DecoderOptions::NONE);
+        let kb1 = classify_lower(&db1.decode()).expect("bzhi rax, [rcx+rax*8], rdx must lower");
+        let mut fn_bz1 = Vec::new();
+        fn_bz1.extend_from_slice(&[0x4C, 0x89, 0xC0]); // mov rax, r8
+        emit_stub_body(kb1, &mut fn_bz1);
+        fn_bz1.push(0xC3);
+        let tbl = [0x1111u64, 0xFFFF_FFFF_FFFF_FFFFu64];
+        let (bz1_lo, bz1_ge) = unsafe {
+            let ptr = alloc_rwx(&fn_bz1);
+            let f: extern "win64" fn(*const u64, u64, u64) -> u64 = std::mem::transmute(ptr);
+            let a = f(tbl.as_ptr(), 0x26, 1);
+            let b = f(tbl.as_ptr(), 64, 1);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            (a, b)
+        };
+        assert_eq!(bz1_lo, 0x0000_003F_FFFF_FFFF);
+        assert_eq!(bz1_ge, 0xFFFF_FFFF_FFFF_FFFF);
+
+        // 3b. +0x0291fca: bzhi rdx, [r14+40h], rdx (dst == idx)
+        let raw_bz2 = [0xC4u8, 0xC2, 0xE8, 0xF5, 0x56, 0x40];
+        let mut db2 = iced_x86::Decoder::with_ip(64, &raw_bz2, 0x140291FCA, iced_x86::DecoderOptions::NONE);
+        let kb2 = classify_lower(&db2.decode()).expect("bzhi rdx, [r14+40h], rdx must lower");
+        let mut fn_bz2 = Vec::new();
+        fn_bz2.extend_from_slice(&[0x41, 0x56, 0x49, 0x89, 0xCE]); // push r14; mov r14, rcx
+        emit_stub_body(kb2, &mut fn_bz2);
+        fn_bz2.extend_from_slice(&[0x48, 0x89, 0xD0, 0x41, 0x5E, 0xC3]); // mov rax, rdx; pop r14; ret
+        let mut mem_blk = [0u64; 16];
+        mem_blk[8] = 0xDEAD_BEEF_CAFE_BABEu64;
+        let bz2_res = unsafe {
+            let ptr = alloc_rwx(&fn_bz2);
+            let f: extern "win64" fn(*const u8, u64) -> u64 = std::mem::transmute(ptr);
+            let r = f(mem_blk.as_ptr() as *const u8, 0x30);
+            VirtualFree(ptr, 0, MEM_RELEASE);
+            r
+        };
+        assert_eq!(bz2_res, 0x0000_BEEF_CAFE_BABE);
     }
 }

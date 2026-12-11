@@ -2,6 +2,13 @@
 
 All notable changes to **Kapemero-legacy** are documented here. This project is **experimental (pre-1.0)**.
 
+## [v0.4.9-ultra-v15-wave7] - 2026-12-10
+### Added & Fixed
+* **`kapemero-isa` Wave 7:** Implemented generic Layer 3 lowerings for `FMA3 [rsp+idx+disp]`, `ShiftMem [rsp]`, `BzhiMem`, and branch-safe `4B tzcnt/lzcnt + jmp` fusion (`31/31` silicon tests; `cave_lowered=329,308`, `remaining_veh=7,072`, `silent_trapped=71` on main PE dry-bind).
+* **Phone-Call Audio & Resampling (`apu.rs` + `main.rs`):** Implemented `DECODE_CONVERT_OPUS` and `CONVERT_PCM` pitch-ramping resampling (`2/2` APU tests) and enabled `VICTORY_XMA_REFILL=1` in the `kapemero-legacy` preset.
+* **ULTRA V15 Fix Patch:** Re-enabled 16-byte AVX1 vector stores on Sandy Bridge (`write_sites.rs`, `95/95` tests pass), fixed `copy_start`-relative 64 KiB WC piece alignment (`wc.rs`, `1/1` test passes), removed two dead assignments (`indirect.rs`), and capped default SSD cache in preset to `24576 MB` (24 GB).
+* **Documentation & Reports:** Added [ULTRA_V15_AUDIT_AND_FIX_REPORT.md](docs/reports/ULTRA_V15_AUDIT_AND_FIX_REPORT.md) and updated [README.md](README.md), [BOOT27_28_CPU_AUDIT.md](docs/reports/BOOT27_28_CPU_AUDIT.md), [BENCHMARKS.md](docs/benchmarks/BENCHMARKS.md), [benchmarks.csv](docs/benchmarks/raw-data/benchmarks.csv), [ENGINEERING_LOG.md](docs/ENGINEERING_LOG.md), and [TROUBLESHOOTING.md](docs/guides/TROUBLESHOOTING.md).
+
 ## [Unreleased]
 * Queued `kapemero-isa` **Wave 7** (4 generic Layer 3 patterns: `FMA3 [rsp]`, `ShiftMem [rsp]`, `BzhiMem`, `tzcnt/lzcnt + jmp rel8` = 44.9% of live open-world VEH).
 * Queued **PGO build** (`rustc 1.100.1`) for `victory.exe` and Pillar 5 surgical fix for black skin-bake masks (`VICTORY_KEEP_GPU_WRITTEN`).

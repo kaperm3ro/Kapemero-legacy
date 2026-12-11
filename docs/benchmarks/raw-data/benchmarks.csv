@@ -16,3 +16,4 @@ Boot25,v0.4.8-pre,1,release_thinlto,v12,OpenWorld_3D_n150,3790,0.75,estimate_0.6
 Boot26,v0.4.8-pre,1,release_sandybridge,v13,OpenWorld_3D_n40_THIN4,2604,0.75,estimate_0.65,1,64,7.27,253.1,95.7,44.9,7.5,5332,18500,98.15,7400
 Boot27,v0.4.8-pilar4-boot28-audit,1,release_sandybridge,v13.2,OpenWorld_3D_n25_THIN0,3963,0.67,estimate_0.75,1,64,7.49,134.8,40.5,0.0,7.3,5313,16070,98.15,7400
 Boot28,v0.4.8-pilar4-boot28-audit,1,release_sandybridge,v14A,OpenWorld_78m_n754_THIN2,4915,0.67,estimate_0.85,1,64,4.67,235.0,47.6,0.3,8.0,6140,18560,98.15,7400
+DryBind_V15,v0.4.9-ultra-v15-wave7,1,release_sandybridge,ULTRA_V15,PE_DryBind_Audit,0,0.67,estimate_0.75,1,64,0.00,0.0,0.0,0.0,0.0,0,0,98.25,7072

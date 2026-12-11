@@ -26,3 +26,11 @@ Confirmed issues observed on the reference Sandy Bridge + Polaris + 16 GB DDR3 +
 * **Polygon explosion + heartbeat deadlock on RX 580 (`Boot #21`):** Keep `VICTORY_MESH_PACKED=0`; use `VICTORY_EMU_INDEXED=1` + `VICTORY_EMU_VS_CULL=1` instead.
 * **Muted phone-call softlock (Hamlet Penitentiary call, `Boot #28`):** Under investigation; use a post-prologue save or reload checkpoint if dialogue audio stalls during low-FPS interiors.
 * **Black diffuse mask on character faces (Open -- Pillar 5):** Persists after `LUT_SAMPLER_FIX=1`; queued for GPU-written skin-bake protection (`VICTORY_KEEP_GPU_WRITTEN`).
+
+## Verified Regressions, False Positives & Open Issues (Through ULTRA V15)
+* **AMD `DxCache` resets / 25-min shader recompile:** Always run from a normal (non-Admin) PowerShell session.
+* **Pitch-black interiors (`Boot #26`):** Keep `ScreenProbes` enabled; do not skip `sptrace`, `spfilter`, `spinject`, or `probegather`.
+* **Sky/surface fragments (`Boot #26`):** Keep `VICTORY_SKIP_CLEAR=0`.
+* **Severe CPU stall on 4C/8T (`Boot #26` & `Boot #28`):** Keep `VICTORY_THIN=0` on 4-core Sandy Bridge CPUs.
+* **Muted phone-call audio (`apu.rs`):** Fixed in ULTRA V15 via `DECODE_CONVERT_OPUS` + `CONVERT_PCM` resampling and `VICTORY_XMA_REFILL=1`.
+* **Known test-suite environment/driver items (not runtime bugs):** `victory-shader` SM 6.6 execution tests require SM 6.6 hardware/WARP beyond Win10 inbox `d3d10warp.dll` (`SM 0x62`) and RX 580 (`SM 0x65`); `pipeline\host.rs` depth-bounds test lacks Agility SDK export in test binary; `descriptor\host.rs` `views_are_made_beside_the_heap_and_copied_in` compares AMD driver heap-header pointers (`VICTORY_VIEW_COPY=0` passes).

@@ -56,3 +56,37 @@ Chronological record of every session, diagnostic, root cause, and measured outc
 ### Boot #28 (Patch v14A) -- 78-Minute Stress Test, `THIN` A/B Rejection & Wave 7 Disassembly
 * **Changes:** A/B tested `THIN=1` (`THIN_THREADS=2`) + `VICTORY_RECOMP_SKIP_SAME=1` + `VICTORY_ISA_PROFILE=1` + `VICTORY_AMBIENT=0.85`.
 * **Result:** **78 minutes continuous (`4,686 s`)** with 0 crashes/TDRs and **`82.77 GB`** saved by SSD cache (`94.2%`). Confirmed `THIN=1` causes `+70 ms` lock contention on `renderer port 6` on 4C/8T (reverted to `THIN=0`), validated `RECOMP_SKIP_SAME=1` (`1.47%` elided), and disassembled **8 open-world VEH hotspots** (`97,267 exc/s` live; 44.9% in 4 generic Wave 7 patterns). See [BOOT27_28_CPU_AUDIT.md](reports/BOOT27_28_CPU_AUDIT.md).
+
+---
+
+## Boots #21 to #28 & ULTRA V15 Pre-Boot Integration
+
+### Boot #21 (Patch v9) -- Cooperative HDD Validation & `MESH_PACKED` Regression
+* Limited HDD concurrent reads to `2`, raised SSD cache to `20 GB`, and tested `VICTORY_MESH_PACKED=1` / `VICTORY_TEX_PACE=1`.
+* SSD cache reached `89.4%`, but `VICTORY_MESH_PACKED=1` triggered polygon explosions on Polaris and pipeline compilation stalls; reverted to `MESH_PACKED=0`.
+
+### Boot #22 (Patch v9.1) -- Open-World Boat Gameplay
+* Reverted `MESH_PACKED=0` and `TEX_PACE=0`, expanded SSD cache to `32 GB`, and set `FLOOR_GLOSS_FIX=1` + `AMBIENT=0.65`.
+* Reached `6-10 FPS` on boat (`15 FPS` lighter scenes) with `0` crashes and `0` TDRs.
+
+### Boot #23 (Patch v10) -- `stream_budget.rs` (`0x24796bc`)
+* Patched Series S streaming pool from `3977 MiB -> 3072 MiB` and enabled `HDR_CLAMP=1`.
+
+### Boot #24 (Patch v11) -- Elimination of 10-Second Freezes
+* Scoped 10 s pipeline wait strictly to one-time bake shaders (`COMPUTE_WAIT=50 ms`, `SCREEN_WAIT=500 ms`), cutting max frame spikes from `10,182.7 ms -> 330.9 ms`.
+
+### Boot #25 (Patch v12) -- Clean Sky & Reflections
+* Enabled `VICTORY_RT_MISS=1` and `VICTORY_NAN_SCRUB=1`, eliminating NaN sky/reflection artifacts (`6.17 avg FPS` across 18.4 minutes).
+
+### Boot #26 (Patch v13) -- Sandy Bridge Native Build (`-C target-cpu=sandybridge`)
+* Added native Sandy Bridge target flags, `PORT_DESCRIPTORS=1`, `EMU_INDEXED=1`, `EMU_VS_CULL=1`, `EARLY_DEPTH=1`, and `LUT_SAMPLER_FIX=1`.
+
+### Boot #27 (Patch v13.2) -- `0.0 ms` GPU Wait & 7.5-8.3 FPS Open World
+* Kept warm shader keys (0-minute recompile), restored `ScreenProbes` for interiors, set `THIN=0`, `RENDER_SCALE=0.67`, and `SHARPEN=0.45`. Achieved `7.49 avg FPS` (`0.0 ms` GPU wait, `99.5%` SSD cache).
+
+### Boot #28 (Patch v14A) -- 78-Minute Stress Test & Wave 7 Disassembly
+* Ran 78 minutes (`4,686 s`, 0 crashes/TDRs, `82.77 GB` saved by SSD cache). Rejected `VICTORY_THIN=1` on 4C/8T (`+70 ms` port 6 lock contention) and mapped 8 open-world VEH hotspots into 4 Wave 7 patterns.
+
+### ULTRA V15 Integration & Fix Patch (Pre-Boot Verification)
+* Integrated Wave 7 (`FMA3 [rsp+idx]`, `ShiftMem [rsp]`, `BzhiMem`, `4B tzcnt/lzcnt + jmp`), added `DECODE_CONVERT_OPUS` + `CONVERT_PCM` + `VICTORY_XMA_REFILL=1` for phone-call audio, aligned `main.rs` (`THIN=0`, `24576 MB` SSD cap, `AMBIENT=0.75`, `FLOOR=0.12`), and fixed `write_sites.rs` (16B AVX1 stores) + `wc.rs` (64 KiB WC alignment) + `indirect.rs` (2 dead assignments).
+* Verified offline (`0` boots): `31/31` `kapemero-isa` tests, `95/95` `victory-loader` tests, `221/221` `victory-hle` tests, `1/1` `wc::tests`, and `0` missing PE imports on dry-bind.
