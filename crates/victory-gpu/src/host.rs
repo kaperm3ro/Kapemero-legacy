@@ -2196,13 +2196,30 @@ fn allocator_pool() -> bool {
 }
 
 /// The most lists recorded into one allocator between its resets
-/// (`VICTORY_ALLOCATOR_APPENDS`): an allocator grows by what its lists
-/// recorded and keeps that size, so one that is never free long enough to
-/// be reset is not given more.
+/// (`VICTORY_LISTS_PER_ALLOCATOR` / `VICTORY_ALLOCATOR_APPENDS`; default `16`
+/// for 16 GB RAM hosts, adapted from port-gellhorn@4a31468c): an allocator
+/// grows by what its lists recorded and keeps that size, so capping appends
+/// limits command-allocator memory growth.
+fn parse_allocator_appends(lists_per: Option<&str>, appends: Option<&str>) -> u32 {
+    lists_per
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .or_else(|| appends.and_then(|v| v.trim().parse::<u32>().ok()))
+        .unwrap_or(16)
+        .max(1)
+}
+
 fn allocator_appends() -> u32 {
     static MOST: OnceLock<u32> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_ALLOCATOR_APPENDS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(32).max(1)
+        let cap = parse_allocator_appends(
+            std::env::var("VICTORY_LISTS_PER_ALLOCATOR").ok().as_deref(),
+            std::env::var("VICTORY_ALLOCATOR_APPENDS").ok().as_deref(),
+        );
+        tracing::info!(
+            lists_per_allocator = cap,
+            "command allocator append cap active (VICTORY_LISTS_PER_ALLOCATOR)"
+        );
+        cap
     })
 }
 
@@ -5124,6 +5141,133 @@ fn land() {
     }
 }
 
+/// `VICTORY_SEGMENT_TIGHT`: back-off when DXGI shared (NON_LOCAL) GPU memory
+/// approaches budget (default `85`%; `0` disables). Sampled at most every
+/// 100 ms with 10-point recovery hysteresis and rate-limited flight settling
+/// (at most once per 250 ms). Adapted from ReVIctory@dd307da3 & victory-low-end@b084391.
+mod segment_tight {
+    use std::sync::{Mutex, OnceLock};
+
+    pub(super) const SAMPLE_MS: u64 = 100;
+    pub(super) const REACT_MS: u64 = 250;
+    pub(super) type VideoMemory = [u64; 4];
+
+    /// Parses `VICTORY_SEGMENT_TIGHT`: `None` (unset) defaults to `85`%; `0` disables;
+    /// `1..=100` arms at that percentage.
+    pub(super) fn pct(raw: Option<&str>) -> Option<u8> {
+        match raw {
+            None => Some(85),
+            Some(s) => s.trim().parse::<u8>().ok().filter(|&p| (1..=100).contains(&p)),
+        }
+    }
+
+    pub(super) fn state() -> Option<&'static Mutex<SegmentTight>> {
+        static STATE: OnceLock<Option<Mutex<SegmentTight>>> = OnceLock::new();
+        STATE
+            .get_or_init(|| {
+                let raw = std::env::var("VICTORY_SEGMENT_TIGHT").ok();
+                let armed = pct(raw.as_deref());
+                tracing::info!(
+                    threshold_pct = ?armed,
+                    "shared GPU aperture back-off configured (VICTORY_SEGMENT_TIGHT)"
+                );
+                armed.map(|p| Mutex::new(SegmentTight::new(p)))
+            })
+            .as_ref()
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) struct SegmentTight {
+        pct: u8,
+        tight: bool,
+        sampled: Option<u64>,
+        reacted: Option<(u64, u64)>,
+    }
+
+    impl SegmentTight {
+        pub(super) const fn new(pct: u8) -> Self {
+            Self { pct, tight: false, sampled: None, reacted: None }
+        }
+
+        pub(super) const fn percent(&self) -> u8 {
+            self.pct
+        }
+
+        pub(super) const fn is_tight(&self) -> bool {
+            self.tight
+        }
+
+        pub(super) fn due(&self, now: u64) -> bool {
+            self.sampled.is_none_or(|last| now >= last.saturating_add(SAMPLE_MS))
+        }
+
+        pub(super) fn sample(&mut self, now: u64, [_, _, budget, used]: VideoMemory) -> Option<bool> {
+            if !self.due(now) {
+                return None;
+            }
+            self.sampled = Some(now);
+            if budget > 0 {
+                let line = if self.tight { self.pct.saturating_sub(10) } else { self.pct };
+                self.tight = u128::from(used) * 100 > u128::from(budget) * u128::from(line);
+            }
+            Some(self.tight)
+        }
+
+        pub(super) fn react(&mut self, now: u64, batch: u64) -> bool {
+            if !self.tight {
+                return false;
+            }
+            if let Some((last_batch, last_at)) = self.reacted
+                && (batch == last_batch || now < last_at.saturating_add(REACT_MS))
+            {
+                return false;
+            }
+            self.reacted = Some((batch, now));
+            true
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{SegmentTight, pct};
+        use super::super::parse_allocator_appends;
+
+        #[test]
+        fn allocator_appends_honors_lists_per_allocator_and_defaults_16() {
+            assert_eq!(parse_allocator_appends(None, None), 16);
+            assert_eq!(parse_allocator_appends(Some("24"), Some("32")), 24);
+            assert_eq!(parse_allocator_appends(None, Some("32")), 32);
+            assert_eq!(parse_allocator_appends(Some("0"), None), 1);
+        }
+
+        #[test]
+        fn segment_tight_defaults_85_and_zero_disables() {
+            assert_eq!(pct(None), Some(85));
+            for raw in [Some(""), Some("0"), Some("101"), Some("-1"), Some("abc")] {
+                assert_eq!(pct(raw), None, "{raw:?}");
+            }
+            assert_eq!(pct(Some("92")), Some(92));
+            assert_eq!(pct(Some(" 80 ")), Some(80));
+        }
+
+        #[test]
+        fn segment_tight_hysteresis_and_rate_limit() {
+            let budget = 1000;
+            let mut st = SegmentTight::new(85);
+            assert_eq!(st.sample(0, [0, 0, budget, 849]), Some(false));
+            assert_eq!(st.sample(50, [0, 0, budget, 999]), None);
+            assert_eq!(st.sample(100, [0, 0, budget, 851]), Some(true));
+            assert!(st.react(100, 1));
+            assert!(!st.react(100, 1));
+            assert!(!st.react(200, 2));
+            assert!(st.react(350, 2));
+            assert_eq!(st.sample(400, [0, 0, budget, 760]), Some(true));
+            assert_eq!(st.sample(500, [0, 0, budget, 740]), Some(false));
+            assert!(!st.react(800, 3));
+        }
+    }
+}
+
 /// The thread that settles the flights once the card has run them all
 /// ([`late`]): without it a bottom-of-pipe write would reach the title only
 /// at the next call that settles, and a title thread that polls such a
@@ -7908,7 +8052,51 @@ impl Host {
         self.send_late(lists, order, parts, heap_sync);
     }
 
+    /// Samples DXGI shared (NON_LOCAL) aperture usage with hysteresis (`VICTORY_SEGMENT_TIGHT`).
+    fn shared_tight(&self) -> bool {
+        let Some(state) = segment_tight::state() else {
+            return false;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        let now = coarse_ms();
+        if !state.due(now) {
+            return state.is_tight();
+        }
+        let Some(vram) = self.video_memory() else {
+            return state.is_tight();
+        };
+        let was = state.is_tight();
+        let Some(tight) = state.sample(now, vram) else {
+            return state.is_tight();
+        };
+        if tight != was {
+            let line = if tight { state.percent() } else { state.percent().saturating_sub(10) };
+            tracing::info!(
+                tight,
+                shared_mb = vram[3] >> 20,
+                shared_budget_mb = vram[2] >> 20,
+                threshold_pct = line,
+                "shared GPU memory (NON_LOCAL) {} {line}% of budget (VICTORY_SEGMENT_TIGHT)",
+                if tight { "exceeded; trimming idle lists/scratch and pacing flights" } else { "recovered" }
+            );
+        }
+        tight
+    }
+
+    fn shared_tight_react(&self, batch: u64) -> bool {
+        let Some(state) = segment_tight::state() else {
+            return false;
+        };
+        let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+        state.react(coarse_ms(), batch)
+    }
+
     fn send_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, parts: &[usize], heap_sync: Option<u64>) {
+        let tight = self.shared_tight();
+        if tight {
+            crate::list::trim_idle();
+            trim_spare_chunks();
+        }
         let apart = split_send();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -7919,6 +8107,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let batch_num = sent.number;
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let this_fence = *submitted;
@@ -7977,6 +8166,8 @@ impl Host {
             }
             relay_wait(WHY_MOST, |line| line.lists < late_most());
         } else if most {
+            self.settle(&mut submitted, WHY_MOST);
+        } else if tight && self.shared_tight_react(batch_num) {
             self.settle(&mut submitted, WHY_MOST);
         } else {
             LINE_MOVED.notify_one();

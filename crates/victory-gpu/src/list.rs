@@ -363,6 +363,24 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     }
 }
 
+/// Releases idle host lists past 64 (and their command memory) when
+/// DXGI shared GPU memory is tight (`VICTORY_SEGMENT_TIGHT`).
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    const KEEP: usize = 64;
+    let mut dropped = Vec::new();
+    {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        while idle.0.len() > KEEP {
+            if let Some(entry) = idle.0.pop() {
+                idle.1 = idle.1.saturating_sub(entry.1);
+                dropped.push(entry);
+            }
+        }
+    }
+    drop(dropped);
+}
+
 /// A wait for a memory value recorded into list `this`, with waits cut
 /// into lists (`crate::queue::cuts`). On the console the queue runs the
 /// list up to the wait, stands there until the value is in memory, and
