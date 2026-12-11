@@ -658,7 +658,9 @@ struct Scheduler {
 
 /// Priority weights per class (low, normal, high and real-time), as the
 /// console's: about 10x per level, counted against request sizes.
-const COST: [u64; 3] = [100, 10, 1];
+/// Adapted from bgrenat/larp-gta@f9d8aee (PR #4014).
+const PRIORITY_CLASSES: usize = 4;
+const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
 
@@ -675,9 +677,9 @@ struct Lanes {
     /// Weighted round robin: each class's virtual time (bytes × cost), and
     /// the time of the last start; within a class, the lane clock of the
     /// last start.
-    clock: [u64; 3],
+    clock: [u64; PRIORITY_CLASSES],
     now: u64,
-    lane_now: [u64; 3],
+    lane_now: [u64; PRIORITY_CLASSES],
     /// Since the last debug summary: requests, bytes written, time spent
     /// running them.
     done: (u64, u64, std::time::Duration),
@@ -740,9 +742,9 @@ fn scheduler() -> Option<&'static Scheduler> {
                     staged: 0,
                     staging: STAGING,
                     starved: false,
-                    clock: [0; 3],
+                    clock: [0; PRIORITY_CLASSES],
                     now: 0,
-                    lane_now: [0; 3],
+                    lane_now: [0; PRIORITY_CLASSES],
                     done: Default::default(),
                     refused: 0,
                     bcpack: Default::default(),
@@ -1097,7 +1099,7 @@ impl Lanes {
 impl Lane {
     fn new(priority: i8, capacity: u16) -> Lane {
         Lane {
-            class: priority.clamp(-1, 1).wrapping_add(1) as usize,
+            class: priority.clamp(-1, 2).wrapping_add(1) as usize,
             capacity: usize::from(capacity),
             clock: 0,
             elevator_head: None,
@@ -2539,9 +2541,9 @@ mod tests {
             staged: 0,
             staging,
             starved: false,
-            clock: [0; 3],
+            clock: [0; PRIORITY_CLASSES],
             now: 0,
-            lane_now: [0; 3],
+            lane_now: [0; PRIORITY_CLASSES],
             done: Default::default(),
             refused: 0,
             bcpack: Default::default(),
@@ -2558,27 +2560,81 @@ mod tests {
     }
 
     #[test]
-    fn priorities_share_by_bytes_about_tenfold() {
+    fn queue_priority_preserves_all_four_console_classes() {
+        assert_eq!(PRIORITY_CLASSES, 4);
+        assert_eq!(COST, [1000, 100, 10, 1]);
+        let classes = [-1, 0, 1, 2].map(|priority| Lane::new(priority, 8).class);
+        assert_eq!(classes, [0, 1, 2, 3]);
+        assert_eq!(Lane::new(i8::MIN, 8).class, 0);
+        assert_eq!(Lane::new(i8::MAX, 8).class, 3);
+    }
+
+    #[test]
+    fn realtime_lane_has_its_own_virtual_clock_after_high_starts() {
         let mut l = lanes(STAGING);
-        l.lanes.insert(0, Lane::new(0, 4096));
-        l.lanes.insert(1, Lane::new(1, 4096));
-        l.lanes.insert(2, Lane::new(2, 4096)); // real-time: as high
-        for _ in 0..400 {
-            for id in 0..3 {
+        l.lanes.insert(1, Lane::new(1, 8));
+        l.lanes.insert(2, Lane::new(1, 8));
+        l.lanes.insert(3, Lane::new(2, 8));
+        read(&mut l, 1, 0, 1 << 20);
+        read(&mut l, 2, 0, 1 << 20);
+        read(&mut l, 3, 0, 1 << 20);
+        (1..=3).for_each(|id| l.submit(id, false));
+        // High ties with real-time at virtual time 0 and starts first; once high
+        // advances its class clock, real-time must run before the second high lane.
+        let high = l.start().expect("high-priority request starts");
+        assert_eq!(high.lane, 1);
+        l.finish(&high, Ok(()));
+        let realtime = l.start().expect("real-time request starts next");
+        assert_eq!(realtime.lane, 3);
+        l.finish(&realtime, Ok(()));
+    }
+
+    #[test]
+    fn priorities_share_by_bytes_about_tenfold() {
+        // 1. All four console priority classes (low, normal, high, real-time)
+        // share by about 10x per level: 1 : 10 : 100 : 1000.
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(-1, 4096));
+        l.lanes.insert(1, Lane::new(0, 4096));
+        l.lanes.insert(2, Lane::new(1, 4096));
+        l.lanes.insert(3, Lane::new(2, 4096));
+        for _ in 0..1100 {
+            for id in 0..4 {
                 read(&mut l, id, 0, 4096);
             }
         }
-        (0..3).for_each(|id| l.submit(id, false));
-        let mut started = [0u32; 3];
-        for _ in 0..330 {
+        (0..4).for_each(|id| l.submit(id, false));
+        let mut started = [0u32; 4];
+        for _ in 0..1111 {
             let job = l.start().unwrap();
             started[job.lane as usize] += 1;
             l.finish(&job, Ok(()));
         }
-        // Normal gets about a tenth of what high and real-time get together.
-        assert_eq!(started[1] + started[2], 300, "{started:?}");
-        assert_eq!(started[0], 30, "{started:?}");
-        assert!(started[1].abs_diff(started[2]) <= 1, "{started:?}");
+        assert_eq!(started, [1, 10, 100, 1000], "{started:?}");
+
+        // 2. Peer lanes in the same class share equally while real-time keeps
+        // 10x throughput over high and 100x over normal.
+        let mut peers = lanes(STAGING);
+        peers.lanes.insert(0, Lane::new(0, 4096));
+        peers.lanes.insert(1, Lane::new(1, 4096));
+        peers.lanes.insert(2, Lane::new(1, 4096));
+        peers.lanes.insert(3, Lane::new(2, 4096));
+        for _ in 0..400 {
+            for id in 0..4 {
+                read(&mut peers, id, 0, 4096);
+            }
+        }
+        (0..4).for_each(|id| peers.submit(id, false));
+        let mut peer_started = [0u32; 4];
+        for _ in 0..333 {
+            let job = peers.start().unwrap();
+            peer_started[job.lane as usize] += 1;
+            peers.finish(&job, Ok(()));
+        }
+        assert_eq!(peer_started[0], 3, "{peer_started:?}");
+        assert_eq!(peer_started[1] + peer_started[2], 30, "{peer_started:?}");
+        assert!(peer_started[1].abs_diff(peer_started[2]) <= 1, "{peer_started:?}");
+        assert_eq!(peer_started[3], 300, "{peer_started:?}");
     }
 
     #[test]
