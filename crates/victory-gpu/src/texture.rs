@@ -1107,8 +1107,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         .as_ref()
         .is_some_and(|set| set.contains(&(resource as usize)));
     // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
+    // even if the title later writes its memory too. With
+    // `VICTORY_KEEP_GPU_WRITTEN` (on; `0` turns it off) level by level: the
+    // levels copies write keep them, the others still come from title memory,
+    // so the upload is asked for while there is such a level among those from
+    // `first` on, and what it leaves out is decided when the list is submitted
+    // (`PreludeUpload::finish_refresh`).
+    if host_written && !(keep_gpu_written() && title_levels_left(resource, first)) {
         return;
     }
     // Once a list for each first level; not again for one that the list's
@@ -1181,7 +1186,192 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         copy,
         resource: resource as usize,
         on_demand,
+        spared: 0,
     });
+}
+
+/// `VICTORY_KEEP_GPU_WRITTEN` (on; `0` turns it off): an upload from title
+/// memory leaves out the levels the host GPU copied into, also when the
+/// copy was recorded after the upload was asked for and submitted before it
+/// ([`GpuWritten`]). Off, a texture the host copied into is not uploaded
+/// again from the copy's recording on, and nothing else is kept.
+/// Adapted from VIctory-xmem@8ee35728 (dbd059f8) & ReVIctory@dd307da3.
+pub(crate) fn keep_gpu_written() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_KEEP_GPU_WRITTEN").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "uploads over textures the host GPU wrote since they were asked for are left out (VICTORY_KEEP_GPU_WRITTEN)"
+        );
+        on
+    })
+}
+
+/// What lists' copies and resolves write of a host copy on the host GPU, a
+/// bit for each subresource: title memory never has those bytes (on the
+/// console the GPU wrote that memory itself), so an upload from title
+/// memory over them puts back whatever the memory held before.
+pub(crate) struct GpuWritten {
+    /// The subresources recorded copies and resolves write.
+    recorded: std::sync::atomic::AtomicU64,
+    /// Those of them whose lists were submitted.
+    submitted: std::sync::atomic::AtomicU64,
+    /// The first level from which on `recorded` has every level of every
+    /// layer; `levels`: none.
+    whole_from: std::sync::atomic::AtomicU32,
+    /// The levels of a layer and the layers (a volume's slices are one):
+    /// level `l` of layer `a` is subresource `a * levels + l`.
+    levels: u32,
+    layers: u32,
+}
+
+impl GpuWritten {
+    /// Of a host texture described by `d`, with nothing written.
+    pub(crate) fn of(d: &D3D12_RESOURCE_DESC) -> GpuWritten {
+        let levels = u32::from(d.MipLevels).max(1);
+        GpuWritten {
+            recorded: Default::default(),
+            submitted: Default::default(),
+            whole_from: std::sync::atomic::AtomicU32::new(levels),
+            levels,
+            layers: if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                1
+            } else {
+                u32::from(d.DepthOrArraySize).max(1)
+            },
+        }
+    }
+
+    /// Every subresource; 0 if there are more than 64.
+    fn all(&self) -> u64 {
+        match self.levels * self.layers {
+            count @ ..=64 => low_bits(count as usize),
+            _ => 0,
+        }
+    }
+
+    /// A list records a copy or resolve into subresource `sub` (`None`:
+    /// into every one). Returns the bits to [`GpuWritten::submit`] when
+    /// that list is submitted; 0 if there is nothing to keep of it.
+    pub(crate) fn record(&self, sub: Option<u32>) -> u64 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let all = self.all();
+        let written = match sub {
+            None => all,
+            Some(sub) if sub < self.levels * self.layers => all & 1u64.checked_shl(sub).unwrap_or(0),
+            Some(_) => 0,
+        };
+        if written == 0 {
+            return 0;
+        }
+        let before = self.recorded.fetch_or(written, Relaxed);
+        let now = before | written;
+        if now != before {
+            let mut from = self.levels;
+            while from > 0 && (0..self.layers).all(|a| now & (1 << (a * self.levels + from - 1)) != 0) {
+                from -= 1;
+            }
+            self.whole_from.fetch_min(from, Relaxed);
+        }
+        written
+    }
+
+    /// The list that recorded copies or resolves into `written`
+    /// ([`GpuWritten::record`]) is submitted.
+    pub(crate) fn submit(&self, written: u64) {
+        self.submitted.fetch_or(written, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Of the `count` subresources from `first` on, those that copies and
+    /// resolves of submitted lists wrote: a bit each, the first one's bit 0.
+    fn submitted_of(&self, first: u32, count: usize) -> u64 {
+        let written = self.submitted.load(std::sync::atomic::Ordering::Acquire);
+        written.checked_shr(first).unwrap_or(0) & low_bits(count)
+    }
+}
+
+/// The lowest `count` bits (all 64 from there on).
+fn low_bits(count: usize) -> u64 {
+    if count >= 64 { u64::MAX } else { (1 << count) - 1 }
+}
+
+/// Whether an upload of the levels from `first` on of `resource`, a texture
+/// the host copied into, still has a level to bring: one that no recorded
+/// copy or resolve writes.
+fn title_levels_left(resource: This, first: u32) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    crate::resource::made_copy(resource).is_some_and(|copy| {
+        let written = &copy.gpu_written;
+        let first = first.saturating_sub(copy.base).min(written.levels - 1);
+        written.recorded.load(Relaxed) != 0 && written.whole_from.load(Relaxed) > first
+    })
+}
+
+/// Counts an upload [`keep_gpu_written`] left `left` of `parts`
+/// subresources out of, and logs the first 40 and then every 1000th.
+fn spared_upload(upload: &PreludeUpload, left: usize, parts: usize) {
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 40 || n.is_multiple_of(1000) {
+        tracing::info!(
+            n,
+            memory = ?upload.staging.memory,
+            left,
+            levels = parts,
+            "an upload from title memory over a texture the host GPU copied into since it was asked for is left out (VICTORY_KEEP_GPU_WRITTEN)"
+        );
+    }
+}
+
+/// Whether an upload copies its staging buffer's part `i` (not among the
+/// `spared` subresources that earlier submitted lists copied into).
+fn part_sent(i: usize, spared: u64) -> bool {
+    i >= 64 || spared & (1 << i) == 0
+}
+
+#[cfg(test)]
+mod gpu_written_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+
+    fn desc_2d(mips: u16, layers: u16) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            MipLevels: mips,
+            DepthOrArraySize: layers,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn spares_only_submitted_gpu_written_subresources() {
+        let g = GpuWritten::of(&desc_2d(6, 1));
+        let m2 = g.record(Some(2));
+        assert_eq!(m2, 1 << 2);
+        assert_eq!(g.submitted_of(0, 6), 0);
+        g.submit(m2);
+        assert_eq!(g.submitted_of(0, 6), 1 << 2);
+        assert!(part_sent(0, g.submitted_of(0, 6)));
+        assert!(!part_sent(2, g.submitted_of(0, 6)));
+        assert_eq!(g.submitted_of(2, 4), 1);
+    }
+
+    #[test]
+    fn whole_from_tracks_contiguous_tail_mips() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let g = GpuWritten::of(&desc_2d(4, 1));
+        assert_eq!(g.whole_from.load(Relaxed), 4);
+        g.record(Some(3));
+        assert_eq!(g.whole_from.load(Relaxed), 3);
+        g.record(Some(1));
+        assert_eq!(g.whole_from.load(Relaxed), 3);
+        g.record(Some(2));
+        assert_eq!(g.whole_from.load(Relaxed), 1);
+        let all = g.record(None);
+        assert_eq!(all, low_bits(4));
+        assert_eq!(g.whole_from.load(Relaxed), 0);
+    }
 }
 
 /// Pure claim helper for [`PreludeUpload::finish_refresh`]: returns
@@ -1206,6 +1396,10 @@ pub(crate) struct PreludeUpload {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     resource: usize,
     on_demand: Option<crate::resource::OnDemand>,
+    /// The staging buffer's parts this upload leaves out, a bit each: what
+    /// lists submitted before its own copied into
+    /// ([`PreludeUpload::finish_refresh`], which sets it).
+    spared: u64,
 }
 
 impl PreludeUpload {
@@ -1217,13 +1411,31 @@ impl PreludeUpload {
     /// Called on the submitting thread after `self.staging.refresh()` has
     /// completed for this submission. Returns `Some(first_upload)` when the
     /// list's prelude must record `CopyTextureRegion` into `self.copy.texture`.
-    pub(crate) fn finish_refresh(&self) -> Option<bool> {
+    pub(crate) fn finish_refresh(&mut self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
+        let parts = self.staging.footprints.len();
+        let first = self.staging.first - self.staging.level0;
+        if keep_gpu_written() {
+            self.spared = self.copy.gpu_written.submitted_of(first, parts);
+            if self.spared != 0 && self.spared == low_bits(parts) {
+                spared_upload(self, parts, parts);
+                return None;
+            }
+        }
         let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        if self.spared != 0 {
+            let left = (0..parts.min(64)).filter(|&i| self.spared & (1 << i) != 0).count();
+            if left != 0 {
+                spared_upload(self, left, parts);
+            }
+            if !(0..parts).any(|i| part_sent(i, self.spared)) {
+                return None;
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexUploads, 1);
         self.copy.mark_uploaded_in(crate::host::submissions().0);
@@ -1282,6 +1494,9 @@ impl PreludeUpload {
         // The staging buffer lives as long as `self.staging`, which the list's
         // deferred steps hold until the list is reset after GPU completion.
         for (i, footprint) in self.staging.footprints.iter().enumerate() {
+            if !part_sent(i, self.spared) {
+                continue;
+            }
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },

@@ -1225,6 +1225,9 @@ pub(crate) struct HostTexture {
     /// VRAM bytes saved on this host copy by `VICTORY_TEXTURE_DROP_MIPS`
     /// (counted in [`DROPPED_MIP_SAVED`] while this copy lives).
     drop_saved: u64,
+    /// The subresources lists' copies and resolves write on the host:
+    /// uploads from title memory leave them as they are (`VICTORY_KEEP_GPU_WRITTEN`).
+    pub(crate) gpu_written: crate::texture::GpuWritten,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -3122,7 +3125,9 @@ impl HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let gpu_written = crate::texture::GpuWritten::of(&desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -3142,6 +3147,7 @@ impl HostTexture {
             prefilled: Default::default(),
             flags,
             drop_saved: 0,
+            gpu_written,
         }
     }
 
@@ -3154,7 +3160,9 @@ impl HostTexture {
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: a live texture.
-        let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let desc = unsafe { texture.GetDesc() };
+        let flags = desc.Flags.0 as u32;
+        let gpu_written = crate::texture::GpuWritten::of(&desc);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -3172,6 +3180,7 @@ impl HostTexture {
             prefilled: Default::default(),
             flags,
             drop_saved: 0,
+            gpu_written,
         }
     }
 }
