@@ -1,5 +1,8 @@
 [alias]
 xtask = "run --quiet --package xtask --"
 
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/std:c11 /experimental:c11atomics"
+
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-cpu=sandybridge"]

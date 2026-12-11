@@ -1656,6 +1656,53 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
 /// that ends short of `out` passes: the title's chunks fill it exactly, and
 /// nothing says that is required.
 fn inflate(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    if libdeflate_on() {
+        return inflate_whole(source, out);
+    }
+    inflate_zlib_rs(source, out)
+}
+
+/// `VICTORY_DSTORAGE_LIBDEFLATE=0` disables libdeflate (on by default): zlib
+/// streams are inflated by libdeflate in one call into the whole destination
+/// instead of by zlib-rs. Adapted from VIctory-xmem@8ee35728.
+fn libdeflate_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = libdeflate_from(std::env::var("VICTORY_DSTORAGE_LIBDEFLATE").ok().as_deref());
+        if on {
+            tracing::info!("dstorage: zlib streams inflated by libdeflate (VICTORY_DSTORAGE_LIBDEFLATE)");
+        }
+        on
+    })
+}
+
+fn libdeflate_from(text: Option<&str>) -> bool {
+    text.is_none_or(|v| v.trim() != "0")
+}
+
+/// [`inflate`] by libdeflate (one decompressor per worker).
+fn inflate_whole(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static WHOLE: std::cell::RefCell<libdeflater::Decompressor> =
+            std::cell::RefCell::new(libdeflater::Decompressor::new());
+    }
+    WHOLE.with_borrow_mut(|d| {
+        let out_len = out.len();
+        let mut scratch = [0u8; 1];
+        let dest = if out_len == 0 { &mut scratch[..] } else { out };
+        match d.zlib_decompress(source, dest) {
+            Ok(written) if written <= out_len => Ok(written),
+            Ok(_) => Err(INVALID_DATA),
+            Err(e) => {
+                tracing::debug!(?e, "dstorage: zlib stream (libdeflate)");
+                Err(INVALID_DATA)
+            }
+        }
+    })
+}
+
+/// [`inflate`] fallback using pure-Rust `zlib-rs`.
+fn inflate_zlib_rs(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
     thread_local! {
         static INFLATE: std::cell::RefCell<zlib_rs::Inflate> =
             std::cell::RefCell::new(zlib_rs::Inflate::new(true, 15));
@@ -2774,6 +2821,25 @@ mod tests {
         }
         assert_eq!(xmem::XMemFreePhysicalPages(3, a.as_ptr()), 1);
         assert_eq!(xmem::XMemFreePhysicalPages(1, b.as_ptr()), 1);
+    }
+
+    #[test]
+    fn libdeflate_switch_and_parity_with_zlib_rs() {
+        assert!(libdeflate_from(None));
+        assert!(libdeflate_from(Some("1")));
+        assert!(!libdeflate_from(Some("0")));
+        assert!(!libdeflate_from(Some(" 0 ")));
+        let plain = pattern(65_537);
+        let packed = compress_zlib(&plain);
+        let mut out_ld = vec![0u8; plain.len()];
+        let mut out_zr = vec![0u8; plain.len()];
+        assert_eq!(inflate_whole(&packed, &mut out_ld), Ok(plain.len()));
+        assert_eq!(inflate_zlib_rs(&packed, &mut out_zr), Ok(plain.len()));
+        assert_eq!(out_ld, plain);
+        assert_eq!(out_ld, out_zr);
+        let empty = compress_zlib(&[]);
+        assert_eq!(inflate_whole(&empty, &mut []), Ok(0));
+        assert_eq!(inflate_whole(&packed, &mut []), Err(INVALID_DATA));
     }
 
     #[test]

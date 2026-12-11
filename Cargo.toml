@@ -41,6 +41,9 @@ blake3 = "1.8.7"
 memchr = "2.8.3"
 # SIMD-accelerated pure-Rust zlib/deflate (Zlib license, runtime AVX2/SSE4.2 dispatch).
 zlib-rs = { version = "0.6.8", default-features = false, features = ["std"] }
+# libdeflate (C, MIT; bindings Apache-2.0), pinned 1.26.1 (runtime CPUID dispatch,
+# SSE4.2/AVX1 safe on Sandy Bridge): whole-buffer inflate for DirectStorage.
+libdeflater = "=1.26.1"
 walkdir = "2.5.1"
 tempfile = "3.27.0"
 # Opus decoding for the console's audio decoder (BSD-3-Clause, pure Rust).
