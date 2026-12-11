@@ -1607,6 +1607,14 @@ pub(crate) fn want_level(this: This, first: u32) {
     if host.base == 0 || host.base <= base_level(&r.desc, first) || host.base <= drop_levels(&r.desc) {
         return;
     }
+    // The texture of a view a copy went into holds what title memory does
+    // not: made again from title memory it would lose that
+    // (`VICTORY_PLACED_COPIED`, [`placed_twins`]). It is made whole before
+    // it is first copied into (`crate::texture::twin_copy`), so this keeps
+    // a whole one.
+    if placed_copied() && crate::texture::host_wrote(this as usize) {
+        return;
+    }
     r.host.wanted.store(first, Relaxed);
     // Under the lock, as in `let_go_idle`.
     crate::texture::unstage(this);
@@ -3912,6 +3920,132 @@ fn placed_textures_map() -> &'static std::sync::RwLock<PlacedTextureMap> {
     MAP.get_or_init(|| std::sync::RwLock::new(PlacedTextureMap::default()))
 }
 
+/// Secondary O(1) index of placed textures by guest address so [`placed_twins`]
+/// never scans the entire `PlacedTextureMap` HashMap on every GPU copy.
+#[cfg(windows)]
+type PlacedByAddrMap = std::collections::HashMap<
+    u64,
+    Vec<([u32; 14], usize)>,
+    std::hash::BuildHasherDefault<crate::host::AddressHash>,
+>;
+
+#[cfg(windows)]
+fn placed_by_addr_map() -> &'static std::sync::RwLock<PlacedByAddrMap> {
+    static MAP: std::sync::OnceLock<std::sync::RwLock<PlacedByAddrMap>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::RwLock::new(PlacedByAddrMap::default()))
+}
+
+#[cfg(windows)]
+fn register_placed_by_addr(address: u64, key: [u32; 14], resource: usize) {
+    {
+        let by_addr = placed_by_addr_map().read().unwrap_or_else(|e| e.into_inner());
+        if by_addr
+            .get(&address)
+            .is_some_and(|list| list.iter().any(|&(k, r)| k == key && r == resource))
+        {
+            return;
+        }
+    }
+    let mut by_addr = placed_by_addr_map().write().unwrap_or_else(|e| e.into_inner());
+    let entry = by_addr.entry(address).or_default();
+    if !entry.iter().any(|&(k, r)| k == key && r == resource) {
+        entry.push((key, resource));
+    }
+}
+
+/// Whether a copy into a title texture also goes into the textures of the
+/// views placed over it before (`VICTORY_PLACED_COPIED`; on by default, `0`
+/// turns it off for A/B testing). Adapted from ReVIctory@dd307da3.
+#[cfg(windows)]
+pub(crate) fn placed_copied() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_PLACED_COPIED").map_or(true, |v| v.trim() != "0");
+        tracing::info!(
+            on,
+            "copies into title textures also update overlapping placed views (VICTORY_PLACED_COPIED)"
+        );
+        on
+    })
+}
+
+/// The levels of a view's texture with description words `view` if it is
+/// laid out as the texture with words `written` at the same address, so
+/// that a copy into a level of that one is a copy into the same level of
+/// this one: the same dimension, width, height and layers, elements or
+/// blocks of the same size, and no more levels. `None` if not.
+#[cfg(any(windows, test))]
+fn twin_levels(view: &[u32; 14], written: &[u32; 14]) -> Option<u32> {
+    let block = |f: u32| element(pc_format(f));
+    let levels = view[7] >> 16;
+    (view[0] == written[0]
+        && (view[4], view[5], view[6]) == (written[4], written[5], written[6])
+        && view[7] & 0xFFFF == written[7] & 0xFFFF
+        && (1..=written[7] >> 16).contains(&levels)
+        && block(view[8]).is_some()
+        && block(view[8]) == block(written[8]))
+    .then_some(levels)
+}
+
+/// The textures [`texture_at`] made for views placed where title texture
+/// `this` lies, laid out alike ([`twin_levels`]), each with its levels:
+/// what a copy into `this` is made into as well ([`placed_copied`]; none
+/// without the switch).
+#[cfg(windows)]
+pub(crate) fn placed_twins(this: This) -> Vec<(This, u32)> {
+    if this.is_null() || !placed_copied() {
+        return Vec::new();
+    }
+    let Some((at, d)) = texture_memory(this) else {
+        return Vec::new();
+    };
+    let address = at as u64;
+    let candidates: Vec<([u32; 14], usize)> = {
+        let by_addr = placed_by_addr_map().read().unwrap_or_else(|e| e.into_inner());
+        match by_addr.get(&address) {
+            Some(list) if !list.is_empty() => list.clone(),
+            _ => return Vec::new(),
+        }
+    };
+    // SAFETY: 56 bytes in the description's layout.
+    let words = unsafe { std::ptr::from_ref(&d).cast::<[u32; 14]>().read_unaligned() };
+    let live = placed_textures_map().read().unwrap_or_else(|e| e.into_inner());
+    candidates
+        .into_iter()
+        .filter(|&(k, r)| r != this as usize && live.get(&(address, k)) == Some(&r))
+        .filter_map(|(k, r)| twin_levels(&k, &words).map(|levels| (r as This, levels)))
+        .collect()
+}
+
+#[cfg(test)]
+mod placed_copied_tests {
+    use super::twin_levels;
+
+    fn tex_words(w: u32, h: u32, layers: u32, mips: u32, fmt: u32) -> [u32; 14] {
+        let mut d = [0u32; 14];
+        d[0] = 3; // TEXTURE2D
+        d[4] = w;
+        d[6] = h;
+        d[7] = (mips << 16) | (layers & 0xFFFF);
+        d[8] = fmt;
+        d
+    }
+
+    #[test]
+    fn twin_levels_matches_same_block_size_and_subset_mips() {
+        let written = tex_words(1024, 1024, 1, 10, 98); // BC7_UNORM (16B, 4x4)
+        let view_srgb = tex_words(1024, 1024, 1, 8, 99); // BC7_UNORM_SRGB (16B, 4x4)
+        let view_bc3 = tex_words(1024, 1024, 1, 10, 77); // BC3_UNORM (16B, 4x4)
+        let view_bc1 = tex_words(1024, 1024, 1, 10, 71); // BC1_UNORM (8B, 4x4) - mismatch
+        let view_too_many_mips = tex_words(1024, 1024, 1, 11, 98);
+        assert_eq!(twin_levels(&view_srgb, &written), Some(8));
+        assert_eq!(twin_levels(&view_bc3, &written), Some(10));
+        assert_eq!(twin_levels(&view_bc1, &written), None);
+        assert_eq!(twin_levels(&view_too_many_mips, &written), None);
+    }
+}
+
 #[cfg(windows)]
 fn views_fast_key_on() -> bool {
     crate::live_off!(crate::switch::LiveFlag::ViewsFastKey, "VICTORY_VIEWS_FAST_KEY")
@@ -4060,6 +4194,21 @@ pub(crate) fn existing_texture_at(address: u64, desc: &[u32; 14]) -> Option<This
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]
 pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
+    let key = placed_texture_key(desc);
+    #[cfg(not(feature = "diagnostics"))]
+    if views_fast_key_on() {
+        let map = placed_textures_map().read().unwrap_or_else(|e| e.into_inner());
+        if let Some(&r) = map.get(&(address, key)) {
+            return Some(r as This);
+        }
+    }
+    let out = texture_at_inner(address, desc)?;
+    register_placed_by_addr(address, key, out as usize);
+    Some(out)
+}
+
+#[cfg(windows)]
+fn texture_at_inner(address: u64, desc: &[u32; 14]) -> Option<This> {
     // Words 1 and 13 of the description are the filler of its layout
     // (after the dimension, and at the end): the title leaves there what
     // its stack held, and two views of one texture that differed only in
