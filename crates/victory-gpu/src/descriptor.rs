@@ -1230,10 +1230,56 @@ impl RtvRecord {
                 0,
             ]
         };
-        // A target or depth view: of a target, in its stand-in format.
-        words[0] = crate::resource::target_format(crate::resource::pc_format(words[0]));
+        // Upstream #3436 (adapted from kalinizer/victory-polaris@ae450f1):
+        // an explicit RTV/DSV desc that leaves Format UNKNOWN (0) on a
+        // typeless host copy (e.g. sRGB+UAV or Depth+SRV) is refused by
+        // D3D12, leaving the target black. Fill from the title format instead.
+        let typeless_format = (words[0] == 0)
+            .then(|| crate::resource::view_format(self.resource))
+            .flatten();
+        words[0] = resolve_rtv_view_format(words[0], typeless_format);
         // SAFETY: both host view descriptions are 24 bytes in this layout.
         Some(unsafe { (&raw const words).cast::<T>().read_unaligned() })
+    }
+}
+
+/// Resolves an RTV/DSV view format word for host D3D12 (#3436).
+/// When `described_format == 0` (`DXGI_FORMAT_UNKNOWN`) on a typeless host
+/// copy, fills `typeless_format` (the title's own format) before applying
+/// `pc_format` and `target_format`. Typed host copies (`None`) keep `0`.
+#[cfg(windows)]
+fn resolve_rtv_view_format(described_format: u32, typeless_format: Option<u32>) -> u32 {
+    let raw = if described_format == 0 {
+        typeless_format.unwrap_or(0)
+    } else {
+        described_format
+    };
+    crate::resource::target_format(crate::resource::pc_format(raw))
+}
+
+#[cfg(all(test, windows))]
+mod rtv_format_tests {
+    use super::resolve_rtv_view_format;
+
+    #[test]
+    fn unknown_format_on_typeless_copy_uses_title_format() {
+        // Typed host copy (view_format = None) preserves DXGI_FORMAT_UNKNOWN (0).
+        assert_eq!(resolve_rtv_view_format(0, None), 0);
+        // Typeless sRGB/color copy (e.g. R8G8B8A8_UNORM = 28) fills UNKNOWN.
+        let color = crate::resource::target_format(crate::resource::pc_format(28));
+        assert_ne!(color, 0);
+        assert_eq!(resolve_rtv_view_format(0, Some(28)), color);
+        // Typeless depth copy (D32_FLOAT = 40) fills UNKNOWN.
+        let depth = crate::resource::target_format(crate::resource::pc_format(40));
+        assert_ne!(depth, 0);
+        assert_eq!(resolve_rtv_view_format(0, Some(40)), depth);
+    }
+
+    #[test]
+    fn explicit_format_is_never_overwritten_by_typeless_fallback() {
+        let expected = crate::resource::target_format(crate::resource::pc_format(28));
+        assert_eq!(resolve_rtv_view_format(28, Some(40)), expected);
+        assert_eq!(resolve_rtv_view_format(28, None), expected);
     }
 }
 
