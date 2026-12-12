@@ -3471,6 +3471,10 @@ struct CardRange {
     /// Looked at by `crate::picked`, and not declared: what is found changed
     /// there was written through a view nobody declared. Not landed.
     picked: bool,
+    /// With [`lean_on`]: pieces left by earlier compares that this
+    /// submission's sends hash again, compared ahead of the sends in a list
+    /// of their own (`heat::Lean::ahead`), not by the compare after its lists.
+    ahead: bool,
 }
 
 impl CardPlan {
@@ -3506,7 +3510,34 @@ struct CardPlan {
     sends: Option<send::Memory>,
     /// With [`upq`]: the copy list and buffer what went up came through.
     up: Option<upq::Slot>,
+    /// Monotonic plan sequence number for [`lean_on`] (`heat::Lean`).
+    number: u64,
 }
+
+/// Whether declared ranges are read whole only once in so many submissions
+/// ([`heat::every`], `VICTORY_CARD_COMPARE_EVERY=<D>`; default `30`, `0` off).
+/// Active only with [`relay`], whose compares store the hashes they make.
+fn lean_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = heat::every().is_some() && relay();
+        if heat::every().is_some() {
+            tracing::info!(
+                on,
+                every = heat::every(),
+                hot = heat::hot_span(),
+                ahead = heat::ahead_on(),
+                "compares read a declared range whole once in so many submissions and hot pieces between (VICTORY_CARD_COMPARE_EVERY)"
+            );
+        }
+        on
+    })
+}
+
+/// Leaf lock for [`lean_on`] (`heat::Lean`). Always acquired after `CARD_WORK`
+/// (or alone on `victory-relay`); never nests another lock inside.
+static LEAN: Mutex<Option<heat::Lean>> = Mutex::new(None);
+static LEAN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// One piece of submission-time work, in recorded order.
 enum Step {
@@ -5826,6 +5857,7 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+mod heat;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 mod panel;
@@ -6984,6 +7016,105 @@ impl Host {
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         let mut up = None;
+        let plan_number = if sent_as > 0 {
+            sent_as
+        } else {
+            LEAN_SEQ.fetch_add(1, Ordering::Relaxed) + 1
+        };
+        let mut ahead: Vec<CardRange> = Vec::new();
+        if lean_on() && heat::ahead_on() && !dirty.is_empty() {
+            let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+            let lean = lean.get_or_insert_with(Default::default);
+            for ((shadow, ranges), pages) in dirty.iter().zip(&masked) {
+                if !shadow.card_sides().is_some_and(|(_, before, _)| before.is_some()) {
+                    continue;
+                }
+                // Match every piece the sync list below will rehash (both dirty
+                // ranges and masked pages, or all pieces when hashed whole).
+                let runs: Option<Vec<(u32, u32)>> = (!whole.iter().any(|s| Arc::ptr_eq(s, shadow))).then(|| {
+                    let page_ranges = pages.iter().map(|p| (p.at, p.at + 4 * p.words as usize));
+                    ranges
+                        .iter()
+                        .copied()
+                        .chain(page_ranges)
+                        .map(|(a, b)| {
+                            let run = shadow.card_run(a, b);
+                            (run.first, run.first + run.pieces)
+                        })
+                        .collect()
+                });
+                let mut spans: Vec<crate::shadow::CardSpan> = Vec::new();
+                for (piece, from, to) in lean.ahead(shadow.id(), runs.as_deref()) {
+                    let range = shadow.card_run(from as usize, to as usize);
+                    if piece < range.first || piece - range.first >= range.pieces {
+                        continue;
+                    }
+                    let (lo, hi) = shadow.card_piece(&range, piece - range.first);
+                    if lo >= hi {
+                        continue;
+                    }
+                    match spans.last_mut() {
+                        Some(last) if last.first + last.pieces == piece && last.to as usize == lo => {
+                            last.pieces += 1;
+                            last.to = hi as u32;
+                        }
+                        _ => spans.push(shadow.card_run(lo, hi)),
+                    }
+                }
+                let base = shadow.span().0 as usize;
+                for span in spans {
+                    let room = u64::from(work.taken + span.pieces) * 4 <= work.differs.2;
+                    let at = work.taken;
+                    if room {
+                        work.taken += span.pieces;
+                    } else {
+                        heat::LEAN_STATS[heat::lean_stat::AHEAD_UNCOMPARED]
+                            .fetch_add(u64::from(span.pieces), Ordering::Relaxed);
+                    }
+                    ahead.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (base + span.from as usize, base + span.to as usize),
+                        span,
+                        at,
+                        compared: room,
+                        picked: false,
+                        ahead: true,
+                    });
+                }
+            }
+        }
+        if ahead.iter().any(|r| r.compared) {
+            let Some(pre) = work.check.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list to compare pieces of host copies in the card's memory ahead of their sends"));
+            };
+            let (allocator, list) = &pre;
+            // SAFETY: list's last run finished; live buffers; compare root signature.
+            let recorded = unsafe {
+                (|| -> windows::core::Result<()> {
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                    list.SetComputeRootSignature(&work.root);
+                    list.SetPipelineState(&work.pso);
+                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    for r in ahead.iter().filter(|r| r.compared) {
+                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                            continue;
+                        };
+                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        card_pass(list, &r.span, size as u32, r.at, 2);
+                        CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
+                    }
+                    list.Close()?;
+                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    Ok(())
+                })()
+            };
+            if let Err(e) = recorded {
+                fail(format_args!("the compare of host copies in the card's memory ahead of their sends could not be sent ({e})"));
+            }
+            used.push((true, pre));
+        }
         if !dirty.is_empty() {
             // Read each copy's hash buffer once so a concurrent `card_take`
             // (with `take_unlocked()`) cannot split transitions and hash passes.
@@ -7135,7 +7266,7 @@ impl Host {
         }
         drop(order);
         let mut plan = CardPlan {
-            ranges: Vec::new(),
+            ranges: ahead,
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -7143,10 +7274,12 @@ impl Host {
             looks,
             sends: own.map(send::Own::memory),
             up,
+            number: plan_number,
         };
         // Each byte once, as the copy-back joins the declared ranges. The
         // results go behind those of plans still in the air.
         let mut at = work.taken;
+        let lean_every = if flown { lean_on().then(heat::every).flatten() } else { None };
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
             sorted.sort_unstable();
@@ -7158,21 +7291,54 @@ impl Host {
                 }
             }
             let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let base = shadow.span().0 as usize;
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
                 };
-                let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan.ranges.push(CardRange {
-                    shadow: shadow.clone(),
-                    declared: (from, to),
-                    span,
-                    at,
-                    compared,
-                    picked: false,
-                });
-                if compared {
-                    at += span.pieces;
+                let chosen = if twin && let Some(every) = lean_every {
+                    let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+                    let lean = lean.get_or_insert_with(Default::default);
+                    lean.plan(plan_number, every, heat::hot_span(), shadow.id(), span.first, span.pieces, (span.from, span.to))
+                } else {
+                    None
+                };
+                if let Some(mask) = chosen {
+                    for (p_start, p_end) in heat::chosen_runs(&mask) {
+                        let (lo, _) = shadow.card_piece(&span, p_start);
+                        let (_, hi) = shadow.card_piece(&span, p_end - 1);
+                        if lo >= hi {
+                            continue;
+                        }
+                        let part = shadow.card_run(lo, hi);
+                        let compared = u64::from(at + part.pieces) * 4 <= work.differs.2;
+                        plan.ranges.push(CardRange {
+                            shadow: shadow.clone(),
+                            declared: (base + lo, base + hi),
+                            span: part,
+                            at,
+                            compared,
+                            picked: false,
+                            ahead: false,
+                        });
+                        if compared {
+                            at += part.pieces;
+                        }
+                    }
+                } else {
+                    let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
+                    plan.ranges.push(CardRange {
+                        shadow: shadow.clone(),
+                        declared: (from, to),
+                        span,
+                        at,
+                        compared,
+                        picked: false,
+                        ahead: false,
+                    });
+                    if compared {
+                        at += span.pieces;
+                    }
                 }
             }
         }
@@ -7189,12 +7355,13 @@ impl Host {
                     at,
                     compared: true,
                     picked: true,
+                    ahead: false,
                 });
                 at += span.pieces;
             }
         }
         work.taken = at;
-        if plan.ranges.iter().any(|r| r.compared) {
+        if plan.ranges.iter().any(|r| r.compared && !r.ahead) {
             let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
             };
@@ -7219,7 +7386,8 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for r in plan.ranges.iter().filter(|r| r.compared) {
+                    // (Not the pieces compared ahead of the sends.)
+                    for r in plan.ranges.iter().filter(|r| r.compared && !r.ahead) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
@@ -7387,6 +7555,22 @@ impl Host {
                     let copy = std::sync::Arc::as_ptr(&r.shadow) as usize;
                     if upcheck::on() {
                         upcheck::declared(r.shadow.id(), r.span.from as usize, r.span.to as usize);
+                    }
+                    if lean_on() && r.compared {
+                        let changed: Vec<u32> = (0..r.span.pieces)
+                            .filter(|&p| differs.get((r.at + p) as usize).is_some_and(|&d| torn::flagged(d)))
+                            .collect();
+                        if r.ahead {
+                            heat::LEAN_STATS[heat::lean_stat::AHEAD_FOUND]
+                                .fetch_add(changed.len() as u64, Ordering::Relaxed);
+                        }
+                        if !changed.is_empty() {
+                            let mut lean = LEAN.lock().unwrap_or_else(|e| e.into_inner());
+                            let lean = lean.get_or_insert_with(Default::default);
+                            for &p in &changed {
+                                lean.found(r.shadow.id(), r.span.first + p, plan.number);
+                            }
+                        }
                     }
                     for p in 0..r.span.pieces {
                         if fetched.binary_search(&(copy, r.span.first + p)).is_err() {
@@ -7872,15 +8056,22 @@ impl Host {
         let mut total = 0u64;
         plan.picked_found(differs);
         for (i, r) in plan.ranges.iter().enumerate().filter(|(_, r)| !r.picked) {
+            let mut ahead_changed = 0u64;
             for p in 0..r.span.pieces {
                 if r.compared && !torn::flagged(differs[(r.at + p) as usize]) {
                     continue;
+                }
+                if r.ahead && r.compared {
+                    ahead_changed += 1;
                 }
                 let (lo, hi) = r.shadow.card_piece(&r.span, p);
                 if lo < hi && seen.insert((std::sync::Arc::as_ptr(&r.shadow) as usize, lo, hi)) {
                     pieces.push((i, lo, hi, total));
                     total += (hi - lo) as u64;
                 }
+            }
+            if ahead_changed > 0 {
+                heat::LEAN_STATS[heat::lean_stat::AHEAD_FOUND].fetch_add(ahead_changed, Ordering::Relaxed);
             }
             crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
         }
@@ -14286,6 +14477,7 @@ impl Meter {
                     );
                 }
             }
+            heat::lean_line(frames);
             {
                 let [own, asking, still, all] =
                     [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
