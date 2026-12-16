@@ -1,31 +1,34 @@
 # Changelog
 
-All notable changes to **Kapemero-legacy** are documented here. This project is **experimental (pre-1.0)**.
-
-## [v0.4.9-ultra-v15-wave7] - 2026-12-10
-### Added & Fixed
-* **`kapemero-isa` Wave 7:** Implemented generic Layer 3 lowerings for `FMA3 [rsp+idx+disp]`, `ShiftMem [rsp]`, `BzhiMem`, and branch-safe `4B tzcnt/lzcnt + jmp` fusion (`31/31` silicon tests; `cave_lowered=329,308`, `remaining_veh=7,072`, `silent_trapped=71` on main PE dry-bind).
-* **Phone-Call Audio & Resampling (`apu.rs` + `main.rs`):** Implemented `DECODE_CONVERT_OPUS` and `CONVERT_PCM` pitch-ramping resampling (`2/2` APU tests) and enabled `VICTORY_XMA_REFILL=1` in the `kapemero-legacy` preset.
-* **ULTRA V15 Fix Patch:** Re-enabled 16-byte AVX1 vector stores on Sandy Bridge (`write_sites.rs`, `95/95` tests pass), fixed `copy_start`-relative 64 KiB WC piece alignment (`wc.rs`, `1/1` test passes), removed two dead assignments (`indirect.rs`), and capped default SSD cache in preset to `24576 MB` (24 GB).
-* **Documentation & Reports:** Added [ULTRA_V15_AUDIT_AND_FIX_REPORT.md](docs/reports/ULTRA_V15_AUDIT_AND_FIX_REPORT.md) and updated [README.md](README.md), [BOOT27_28_CPU_AUDIT.md](docs/reports/BOOT27_28_CPU_AUDIT.md), [BENCHMARKS.md](docs/benchmarks/BENCHMARKS.md), [benchmarks.csv](docs/benchmarks/raw-data/benchmarks.csv), [ENGINEERING_LOG.md](docs/ENGINEERING_LOG.md), and [TROUBLESHOOTING.md](docs/guides/TROUBLESHOOTING.md).
+All notable changes to **Kapemero-Legacy** are documented here.
 
 ## [Unreleased]
-* Queued `kapemero-isa` **Wave 7** (4 generic Layer 3 patterns: `FMA3 [rsp]`, `ShiftMem [rsp]`, `BzhiMem`, `tzcnt/lzcnt + jmp rel8` = 44.9% of live open-world VEH).
-* Queued **PGO build** (`rustc 1.100.1`) for `victory.exe` and Pillar 5 surgical fix for black skin-bake masks (`VICTORY_KEEP_GPU_WRITTEN`).
+- Orderly shutdown hooks (Ctrl+C / WM_CLOSE) to flush logs cleanly and unlock Sandy Bridge PGO profile capture.
+- Consolidate all Stage 03-09 release defaults directly into `--preset kapemero-legacy` and retire legacy `rx580/run_rx580.ps1`.
+- Fence-tracked upload arena reuse and bounded warm block pooling to smooth driving dips on 16 GB DDR3 + HDD.
 
-## [v0.4.8-pilar4-boot28-audit] - 2026-12-10
-### Added
-* Native Sandy Bridge compilation flag (`-C target-cpu=sandybridge`) in `.cargo/config.toml`.
-* Series S streaming pool patch (`stream_budget.rs` at `0x24796bc`, `3977 -> 3072 MiB`).
-* Polaris zero-visual-loss pipeline updates (`RT_MISS=1`, `NAN_SCRUB=1`, `EMU_INDEXED=1`, `EMU_VS_CULL=1`, `EARLY_DEPTH=1`, `LUT_SAMPLER_FIX=1`, `PORT_DESCRIPTORS=1`, `RECOMP_SKIP_SAME=1`, `killfx` anti-TDR filter, `clear_air` sanitization).
-* Full technical audit report (`docs/reports/BOOT27_28_CPU_AUDIT.md`) and updated benchmarks/logs covering Boots #21-#28.
+## [v0.1.0-alpha] - 2026-12-16
+First public preservation and legacy-hardware stability release (11 validated commits `e960bd1..28e8cf8`, 430 offline tests passing, 0% shader cache invalidation).
 
-### Measured Results
-* **Boot #27 (`v13.2`):** Eliminated GPU wait (`0.0 ms` across 25/25 samples, `64.6%` GPU busy), reached `7.5-8.3 FPS` in dense open-world (`3.5k-4.0k` draws), cut Descriptor Sync by `-78%` (`5.8-6.4 ms`), SSD cache hit rate `99.5%`, `FreeRAM` `2.55-3.01 GB`, 0 crashes / 0 TDRs.
-* **Boot #28 (`v14A`):** 78-minute continuous open-world stress test (`82.77 GB` saved by SSD cache), disproved `VICTORY_THIN=1` on 4C/8T (`+70 ms` port 6 lock contention), and isolated `kapemero-isa` Wave 7 (`97,267 exc/s` live).
+### Added & Fixed
+- **Audio (Stage 03):** Ported `VICTORY_AUDIO_MMCSS=1`, async Opus/DSP worker threads, and full `XApuState` phone audio converter.
+- **Texture & Face Integrity (Stage 04):** Ported `VICTORY_KEEP_GPU_WRITTEN=1` per-subresource GPU-written mip guard and `VICTORY_PLACED_COPIED=1` GPU-to-GPU placed copies, resolving black character faces.
+- **16 GB RAM & HDD Resilience (Stage 07):** Ported `VICTORY_ALLOC_WATCHED_KB`, integrated `libdeflate 1.26.1` (MSVC C11 atomics, Sandy Bridge runtime dispatch), preserved all 4 console DirectStorage priority classes (including realtime), and added `VICTORY_LISTS_PER_ALLOCATOR=16`, `VICTORY_SEGMENT_TIGHT=85`, and idle command-list trimming.
+- **Sandy Bridge CPU (Stage 08):** Ported `VICTORY_CARD_COMPARE_EVERY=30` lean range comparison with `VICTORY_CARD_COMPARE_EVERY_AHEAD=1` and added `cargo xtask pgo` scaffolding.
+- **Polaris / RX 580 Visuals (Stage 09):** Filled `UNKNOWN` RTV/DSV formats from the title format on typeless host copies (#3436) and validated typed buffer SRV/UAV formats against host D3D12 `CheckFeatureSupport` (#4179).
+- **Release Packaging:** Added clean non-Admin launcher `play-kapemero-legacy.ps1` locking `VICTORY_THIN=0`, `VICTORY_MESH_PACKED=0`, `VICTORY_SKIP_CLEAR=0`, and active ScreenProbes.
 
-## [v0.4.6-pilar4-boot20-audit] - 2026-12-09
-* Boot #20 open-world transition autopsy, CI workflow, contributor/security docs, and troubleshooting guide.
+### Hardware Validation (Stage 11)
+- ~9-minute continuous live run (`546.9s`) on Intel Core i7-2600 + AMD RX 580 2048SP 8 GB + 16 GB DDR3 + HDD: `Exit Code: 0`, 0 fatal errors, 0 OOM, 0 TDR, 0 illegal instructions.
+- Stable 3-5 FPS on foot and 2-3 FPS driving under heavy HDD streaming with intact faces, textures, and audio.
 
-## [v0.4.5-pilar4-7fps-milestone] - 2026-12-09
-* `kapemero-isa` v5-v6 (30/30 silicon tests, 98.15% native coverage), async GPU readback (`VICTORY_RELAY_COPY`), and `CARD_BUFFERS_MIN_KB=64` (copy-back `125-145 ms -> 4.4-5.3 ms`).
+### Permanently Rejected Regressions
+- Locked `VICTORY_MESH_PACKED=0` (Boot #21 polygon explosion & deadlock on RX 580).
+- Locked `VICTORY_THIN=0` (Boot #28 lock contention & heap/VRAM regression on 4C/8T Sandy Bridge).
+- Locked `VICTORY_SKIP_CLEAR=0` and kept ScreenProbes active (Boot #26 sky/interior corruption).
+
+## [v0.4.6-pilar4-boot20-audit] - 2026-12-09 (Pre-Alpha Historical Milestone)
+- Boot #20 open-world transition autopsy, raw CSV benchmarks, troubleshooting guide, CI workflow, and governance docs.
+
+## [v0.4.5-pilar4-7fps-milestone] - 2026-12-09 (Pre-Alpha Historical Milestone)
+- `kapemero-isa` v5-v6 (98.15% native coverage), async GPU readback (`VICTORY_RELAY_COPY`), and `VICTORY_CARD_BUFFERS_MIN_KB=64`.
