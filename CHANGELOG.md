@@ -3,9 +3,17 @@
 All notable changes to **Kapemero-Legacy** are documented here.
 
 ## [Unreleased]
-- Orderly shutdown hooks (Ctrl+C / WM_CLOSE) to flush logs cleanly and unlock Sandy Bridge PGO profile capture.
+### Added & Optimized (Post-v0.1.0 CPU Fast Paths & PGO Readiness)
+- **Write-Combined Stride Mirror (`VICTORY_OPT_VIEW_MIRROR`):** Elides redundant dynamic-slot `SLOT_STRIDES` writes in `victory-gpu/src/descriptor/host.rs` using relaxed non-RMW loads/stores (avoiding `LOCK XCHG` overhead on Sandy Bridge; adapted from `DanShag/deVIant@45b3d55` / CNF Larp).
+- **Command-List State Pooling (`VICTORY_OPT_LIST_REUSE`):** Adds `State::recycle_clear` (`draw.rs`) and `SPARE_STATES` pooling + batched `IDLE` locking inside `list::recycle()` (`list.rs`), retaining `Vec`/`HashMap`/arena capacities across command-list submissions.
+- **Non-Blocking Speculative Queue Release (`VICTORY_OPT_RELEASE_HELD`):** Ports `Releaser`-aware contention back-off with `RECHECK` loop (`queue.rs`, `fence.rs`, `host.rs`), keeping `Fence` and `Present` synchronous while avoiding lock stalls on speculative `Queue`/`Helper` calls (adapted from `DanShag/deVIant@43b7e9c` / CNF Larp).
+- **Per-Device Root Signature Cache (`VICTORY_ROOT_SIGNATURE_CACHE`):** Deduplicates identical serialized D3D12 root signatures (`pipeline/host.rs`, `pipeline/library.rs`, adapted from `DanShag/deVIant@ee980e4`); verified 1,500 reuses from 166 unique blobs in live gameplay.
+- **Clean PGO Profile Flush Hook (`VICTORY_PGO_FLUSH`):** Adds orderly `std::process::exit(0)` shutdown (with a 5s `TerminateProcess` failsafe watchdog) in `victory-hle/src/modules/lifecycle.rs` when `LLVM_PROFILE_FILE` or `VICTORY_PGO_FLUSH=1` is set, unlocking clean `.profraw` capture for Sandy Bridge PGO.
+- **Live Validation:** 490.2s (~8m17s) continuous open-world run (`n=46` steady 3D windows, avg 8,233 draws/frame): 4.00 FPS mean/median (2.50–5.50 FPS), `Exit Code: 0`, 0 fatal errors, 0 TDRs, 0% shader cache invalidation.
+
+### Planned
 - Consolidate all Stage 03-09 release defaults directly into `--preset kapemero-legacy` and retire legacy `rx580/run_rx580.ps1`.
-- Fence-tracked upload arena reuse and bounded warm block pooling to smooth driving dips on 16 GB DDR3 + HDD.
+- GPU frame-time reduction (RX 580 Polaris Mesh-as-VS fix + shader/pass tuning), Sandy Bridge PGO build, in-engine Frame Generation, and dedicated Kapemero Launcher UI.
 
 ## [v0.1.0-alpha] - 2026-12-16
 First public preservation and legacy-hardware stability release (11 validated commits `e960bd1..28e8cf8`, 430 offline tests passing, 0% shader cache invalidation).

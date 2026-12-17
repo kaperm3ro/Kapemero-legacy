@@ -39,7 +39,7 @@ Maintained by **Kaper (`kaperm3ro`)**.
 
 1. **Sandy Bridge ISA Compatibility (`crates/kapemero-isa`):** Lowers unsupported console x86-64 instructions (AVX2, FMA3, F16C, BMI1/2, MOVBE, LZCNT/TZCNT) via static in-place patches and +/-2 GiB W^X code caves, backed by a lock-free XSTATE VEH fallback. Host crates compile strictly with `-C target-cpu=sandybridge` (31/31 silicon tests passing, Wave 7).
 2. **Legacy HDD & 16 GB RAM Streaming (`crates/kapemero-hdd`, DirectStorage & XMem):** Auto-detects rotational HDDs to activate serialized platter reads, 512 KiB singleflight slabs, a C-LOOK elevator scheduler, and persistent SSD caching. Pairs this with `libdeflate 1.26.1` decompression, all 4 console DirectStorage priority classes (including realtime), write-watched large allocations (`VICTORY_ALLOC_WATCHED_KB`), allocator capping (`VICTORY_LISTS_PER_ALLOCATOR=16`), and shared GPU aperture back-off (`VICTORY_SEGMENT_TIGHT=85`).
-3. **Polaris / RX 580 D3D12 Translation (`victory-gpu` & `victory-shader`):** Emulates mesh shading on GCN 4.0, protects GPU-written mipmaps (`VICTORY_KEEP_GPU_WRITTEN=1`) and placed GPU-to-GPU copies (`VICTORY_PLACED_COPIED=1`) to eliminate black character faces, fixes `UNKNOWN` RTV/DSV formats on typeless host copies (#3436), validates typed buffer SRV/UAV formats against real D3D12 `CheckFeatureSupport` (#4179), and reduces CPU comparison overhead (`VICTORY_CARD_COMPARE_EVERY=30`).
+3. **Polaris / RX 580 D3D12 Translation (`victory-gpu` & `victory-shader`):** Emulates mesh shading on GCN 4.0, protects GPU-written mipmaps (`VICTORY_KEEP_GPU_WRITTEN=1`) and placed GPU-to-GPU copies (`VICTORY_PLACED_COPIED=1`) to eliminate black character faces, fixes `UNKNOWN` RTV/DSV formats on typeless host copies (#3436), validates typed buffer SRV/UAV formats against real D3D12 `CheckFeatureSupport` (#4179), reduces CPU comparison/recording overhead (`VICTORY_CARD_COMPARE_EVERY=30`, `VICTORY_OPT_VIEW_MIRROR=1`, `VICTORY_OPT_LIST_REUSE=1`, `VICTORY_OPT_RELEASE_HELD=1`), and deduplicates D3D12 root signatures (`VICTORY_ROOT_SIGNATURE_CACHE=1`).
 4. **Audio Subsystem (`victory-hle`):** Enables Windows MMCSS thread scheduling (`VICTORY_AUDIO_MMCSS=1`), async Opus/DSP worker threads, and full `XApuState` phone audio conversion.
 
 ## Validated Baseline (v0.1.0-alpha)
@@ -67,7 +67,7 @@ Kapemero-Legacy prioritizes **visual integrity and stability** over inflated fra
 ### Honest Limitations
 - **CPU/Hardware Ceiling:** Translating ~329k unsupported instruction sites and preparing 7,500-9,000 draws/frame (~60-68 ms/frame CPU prep) on a 2011 i7-2600 + RX 580 + HDD puts the realistic, visually intact baseline at **3-5 FPS** (2-3 FPS driving).
 - **Single-Bench Validation:** Metrics reflect controlled testing on the reference hardware listed above and have not yet been broadly reproduced across all legacy CPU/GPU combinations.
-- **PGO Deferred:** Sandy Bridge PGO infrastructure (`cargo xtask pgo`) is in place, but PGO release builds await orderly shutdown hooks to flush profiling data cleanly.
+- **PGO Ready for Capture:** Sandy Bridge PGO infrastructure (`cargo xtask pgo`) and orderly `.profraw` flush hooks (`VICTORY_PGO_FLUSH` / `LLVM_PROFILE_FILE` with 5s failsafe watchdog) are in place and ready for profile capture builds.
 
 ## Quick Start
 
@@ -105,5 +105,5 @@ cargo build --release -p victory
 ## Credits & Legal Notice
 
 - **License:** GNU General Public License v3.0 or later (`GPL-3.0-or-later`) - see [LICENSE](LICENSE).
-- **Upstream & Adapted Open-Source Credits:** Built upon the **VIctory / larp** ecosystem and early research by **OldWolf**, with GPL-3.0-or-later adaptations credited to **bymsec/victory-rx580**, **kalinizer/victory-polaris**, **ReTerryDavis/ReVIctory**, **lobomfz/VIctory-xmem**, **bgrenat/larp-gta**, **caiocpl/victory-low-end**, and **libdeflate** (MIT License).
+- **Upstream & Adapted Open-Source Credits:** Built upon the **VIctory / larp** ecosystem and early research by **OldWolf**, with GPL-3.0-or-later adaptations credited to **bymsec/victory-rx580**, **kalinizer/victory-polaris**, **ReTerryDavis/ReVIctory**, **lobomfz/VIctory-xmem**, **bgrenat/larp-gta**, **caiocpl/victory-low-end**, **DanShag/deVIant** / **CNF Larp**, and **libdeflate** (MIT License).
 - **Legal Notice:** This repository and its releases contain **NO game files, NO game assets, NO saves, NO shader caches, and NO proprietary Microsoft binaries**. Users must supply their own copy of the Xbox Series title and the Direct3D 12 Agility SDK.
