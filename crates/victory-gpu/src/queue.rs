@@ -62,6 +62,32 @@ enum Held {
 #[cfg(windows)]
 static WAITING: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
 
+/// Who calls [`release_held`], so speculative passes can back off when
+/// `VICTORY_OPT_RELEASE_HELD` is active while `Fence`/`Present` stay synchronous.
+/// Ported from CNF Larp / DanShag/deVIant (`LARP_OPT_RELEASE_HELD`, GPL-3.0-or-later).
+#[cfg(windows)]
+#[derive(Clone, Copy)]
+pub(crate) enum Releaser {
+    Queue,
+    Present,
+    Fence,
+    Helper,
+}
+
+/// Whether non-blocking speculative `release_held` contention backoff is enabled
+/// (`VICTORY_OPT_RELEASE_HELD=0` or `off` disables).
+/// Ported from CNF Larp / DanShag/deVIant (`LARP_OPT_RELEASE_HELD`, GPL-3.0-or-later).
+#[cfg(windows)]
+fn parse_opt_release_held(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0" && !v.eq_ignore_ascii_case("off"))
+}
+
+#[cfg(windows)]
+fn opt_release_held() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_opt_release_held(std::env::var_os("VICTORY_OPT_RELEASE_HELD").as_deref()))
+}
+
 #[cfg(windows)]
 fn lock<T>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -204,7 +230,7 @@ fn submit_cut(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
-    release_held(false);
+    release_held(false, Releaser::Queue);
 }
 
 /// A submission to a queue that honours waits, list by list ([`split`]).
@@ -287,7 +313,7 @@ fn submit_split(this: This, lists: &[This]) {
     }
     // What ran may be what another queue waits for, and what was just held
     // may be free to run already.
-    release_held(false);
+    release_held(false, Releaser::Queue);
 }
 
 /// Adds `what()` to what the queue holds, if it holds anything (it waits
@@ -305,25 +331,8 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-/// Runs what waiting queues hold as far as their fences have been reached
-/// (`all`: all of it), each queue's in the order it was given. Called
-/// where a fence may have moved: after a signal and after a submission (a
-/// list's bottom-of-pipe write may be into a fence), never from inside
-/// one.
 #[cfg(windows)]
-pub(crate) fn release_held(all: bool) {
-    if behind::on() {
-        // What queues stand at is looked at by the thread that runs them.
-        behind::wake();
-        return;
-    }
-    // One caller at a time, so a queue's submissions keep their order.
-    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    if lock(&WAITING).is_empty() {
-        return;
-    }
-    let _looking = crate::timeline::span("looking at what queues hold");
-    let _one = lock(&RELEASING);
+fn drain_held(all: bool) {
     loop {
         let queues = lock(&WAITING).clone();
         let mut moved = false;
@@ -431,6 +440,54 @@ pub(crate) fn release_held(all: bool) {
         if !moved {
             break;
         }
+    }
+}
+
+/// Runs what waiting queues hold as far as their fences have been reached
+/// (`all`: all of it), each queue's in the order it was given. Called
+/// where a fence may have moved: after a signal and after a submission (a
+/// list's bottom-of-pipe write may be into a fence), never from inside
+/// one. When `VICTORY_OPT_RELEASE_HELD` is active, speculative callers (`Queue`,
+/// `Helper`) back off if another thread already holds `RELEASING` and flag a
+/// re-check; `Fence` and `Present` always block synchronously.
+/// Ported from CNF Larp / DanShag/deVIant (`LARP_OPT_RELEASE_HELD`, GPL-3.0-or-later).
+#[cfg(windows)]
+pub(crate) fn release_held(all: bool, by: Releaser) {
+    if behind::on() {
+        // What queues stand at is looked at by the thread that runs them.
+        behind::wake();
+        return;
+    }
+    // One caller at a time, so a queue's submissions keep their order.
+    static RELEASING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    static RECHECK: AtomicBool = AtomicBool::new(false);
+    if lock(&WAITING).is_empty() {
+        return;
+    }
+    let _looking = crate::timeline::span("looking at what queues hold");
+    let opt = opt_release_held();
+    let mut guard = if opt && !all && !matches!(by, Releaser::Fence | Releaser::Present) {
+        RECHECK.store(true, Ordering::SeqCst);
+        match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        }
+    } else {
+        lock(&RELEASING)
+    };
+    loop {
+        RECHECK.store(false, Ordering::SeqCst);
+        drain_held(all);
+        drop(guard);
+        if !opt_release_held() || !RECHECK.load(Ordering::SeqCst) {
+            break;
+        }
+        guard = match RELEASING.try_lock() {
+            Ok(g) => g,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => break,
+        };
     }
 }
 
@@ -637,7 +694,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         crate::list::tables_done(lists);
         // What the lists wrote at the bottom of the pipe may be a fence
         // another queue waits for.
-        release_held(false);
+        release_held(false, Releaser::Queue);
         return;
     }
     let _ = this;
@@ -808,7 +865,7 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
                 }
             }
             // The fence may have got there meanwhile.
-            release_held(false);
+            release_held(false, Releaser::Queue);
         }
     }
     let _ = (this, value);
@@ -933,18 +990,18 @@ extern "system" fn present(
         // The present goes into the line of what the queues were given.
     } else if crate::host::late() && !crate::host::late_free_present() {
         crate::host::settle_for_present();
-        release_held(false);
+        release_held(false, Releaser::Present);
         crate::host::settle_for_present();
     } else if crate::host::late() {
         // The present is sent ahead too: what waits for a value a flight
         // will write runs behind that flight, and nothing is settled here.
-        release_held(false);
+        release_held(false, Releaser::Present);
     }
     // shortcut: what a queue still holds at a present runs now, whatever
     // its fence: a wait is not kept across frames.
     #[cfg(windows)]
     if !behind::on() {
-        release_held(forces());
+        release_held(forces(), Releaser::Present);
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if frame.is_power_of_two() {
@@ -1702,5 +1759,18 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn opt_release_held_flag_and_noop_release_work() {
+        use std::ffi::OsStr;
+        assert!(parse_opt_release_held(None));
+        assert!(parse_opt_release_held(Some(OsStr::new("1"))));
+        assert!(!parse_opt_release_held(Some(OsStr::new("0"))));
+        assert!(!parse_opt_release_held(Some(OsStr::new("off"))));
+        assert!(!parse_opt_release_held(Some(OsStr::new("OFF"))));
+        release_held(false, Releaser::Queue);
+        release_held(true, Releaser::Present);
     }
 }

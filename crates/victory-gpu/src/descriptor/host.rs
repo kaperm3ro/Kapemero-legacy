@@ -260,6 +260,11 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    /// Mirror of last-written dynamic-slot `strides` dwords (`index >= count`)
+    /// to elide redundant write-combined stores in [`Self::table_word`]
+    /// (`VICTORY_OPT_VIEW_MIRROR=0` disables).
+    /// Adapted from DanShag/deVIant@45b3d55 / CNF Larp (`LARP_OPT_VIEW_MIRROR`, GPL-3.0-or-later).
+    dyn_strides_held: Box<[std::sync::atomic::AtomicU32]>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2341,6 +2346,15 @@ impl HostHeap {
             next: Mutex::new((0, vec![false; extra as usize])),
             free: std::sync::atomic::AtomicU32::new(extra),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
+            dyn_strides_held: (0..if strides.is_some() {
+                victory_shader::emit::SLOT_STRIDES_COUNT
+                    .saturating_sub(count)
+                    .min(extra) as usize
+            } else {
+                0
+            })
+                .map(|_| std::sync::atomic::AtomicU32::new(Self::DYN_STRIDE_UNWRITTEN))
+                .collect(),
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
@@ -2553,14 +2567,73 @@ impl HostHeap {
     /// typed buffer view, so a slot never shows the word of what it held
     /// before. The title's slots have theirs from `note_buffer` whatever the
     /// switch, and are left alone here.
+    ///
+    /// Because dynamic slots are exclusively owned by one recording thread
+    /// between [`Self::dynamic`] and [`Self::release`] (synchronized by
+    /// `self.next`), `dyn_strides_held` uses non-atomic-RMW relaxed load/store
+    /// instead of `swap` (`LOCK XCHG`), avoiding bus-lock overhead on Sandy Bridge.
     #[inline]
     fn table_word(&self, index: u32, word: u32) {
         if index < self.count || !victory_shader::emit::table_slot_words() {
             return;
         }
+        self.write_dyn_stride(index, word);
+    }
+
+    /// Sentinel value for [`HostHeap::dyn_strides_held`] meaning the dynamic
+    /// slot has not been written through [`Self::write_dyn_stride`] yet.
+    const DYN_STRIDE_UNWRITTEN: u32 = u32::MAX;
+
+    /// Parses `VICTORY_OPT_VIEW_MIRROR`: enabled by default, `0` disables.
+    #[inline]
+    fn parse_opt_view_mirror(val: Option<&std::ffi::OsStr>) -> bool {
+        val.is_none_or(|v| v != "0")
+    }
+
+    /// Whether duplicate dynamic-slot `SLOT_STRIDES` writes are elided via
+    /// `dyn_strides_held` (`VICTORY_OPT_VIEW_MIRROR=0` disables).
+    /// Adapted from DanShag/deVIant@45b3d55 / CNF Larp (`LARP_OPT_VIEW_MIRROR`, GPL-3.0-or-later).
+    #[inline]
+    fn opt_view_mirror() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            Self::parse_opt_view_mirror(std::env::var_os("VICTORY_OPT_VIEW_MIRROR").as_deref())
+        })
+    }
+
+    /// Updates an exclusively owned dynamic-slot mirror entry without an
+    /// atomic RMW (`LOCK XCHG`), returning `false` when the write-combined
+    /// store can be elided.
+    #[inline]
+    fn dyn_stride_should_write(held: &std::sync::atomic::AtomicU32, word: u32) -> bool {
+        if word == Self::DYN_STRIDE_UNWRITTEN {
+            held.store(Self::DYN_STRIDE_UNWRITTEN, std::sync::atomic::Ordering::Relaxed);
+            return true;
+        }
+        if held.load(std::sync::atomic::Ordering::Relaxed) == word {
+            return false;
+        }
+        held.store(word, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Writes `word` for an exclusively owned dynamic slot (`index >= count`)
+    /// into `SLOT_STRIDES`, eliding redundant write-combined stores when
+    /// `VICTORY_OPT_VIEW_MIRROR` is active.
+    #[inline]
+    fn write_dyn_stride(&self, index: u32, word: u32) {
+        if index < self.count {
+            return;
+        }
         if let Some((_, _, data)) = &self.strides
             && index < victory_shader::emit::SLOT_STRIDES_COUNT
         {
+            if Self::opt_view_mirror()
+                && let Some(held) = self.dyn_strides_held.get((index - self.count) as usize)
+                && !Self::dyn_stride_should_write(held, word)
+            {
+                return;
+            }
             // SAFETY: inside the mapping; shaders read it while we write (a
             // dword, either value is one the slot had), and the slot is this
             // caller's until its flight has landed.
@@ -7988,6 +8061,64 @@ mod tests {
         null_for(&view, heap.cpu(0));
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn opt_view_mirror_logic_elides_duplicates_without_sentinel_collision() {
+        use std::ffi::OsStr;
+        use std::sync::atomic::AtomicU32;
+        assert!(HostHeap::parse_opt_view_mirror(None));
+        assert!(HostHeap::parse_opt_view_mirror(Some(OsStr::new("1"))));
+        assert!(HostHeap::parse_opt_view_mirror(Some(OsStr::new("true"))));
+        assert!(!HostHeap::parse_opt_view_mirror(Some(OsStr::new("0"))));
+
+        let held = AtomicU32::new(HostHeap::DYN_STRIDE_UNWRITTEN);
+        // First write of 0 must NOT be elided on an unwritten slot.
+        assert!(HostHeap::dyn_stride_should_write(&held, 0));
+        assert!(!HostHeap::dyn_stride_should_write(&held, 0));
+        assert!(HostHeap::dyn_stride_should_write(&held, 16));
+        assert!(!HostHeap::dyn_stride_should_write(&held, 16));
+        assert!(HostHeap::dyn_stride_should_write(&held, 0));
+        assert!(!HostHeap::dyn_stride_should_write(&held, 0));
+        // Sentinel value itself always flushes and forces the following write to flush.
+        assert!(HostHeap::dyn_stride_should_write(&held, HostHeap::DYN_STRIDE_UNWRITTEN));
+        assert!(HostHeap::dyn_stride_should_write(&held, HostHeap::DYN_STRIDE_UNWRITTEN));
+        assert!(HostHeap::dyn_stride_should_write(&held, 0));
+        assert!(!HostHeap::dyn_stride_should_write(&held, 0));
+    }
+
+    #[test]
+    fn opt_view_mirror_elides_duplicate_dynamic_stride_writes() {
+        let Some(heap) = HostHeap::new(false, 4) else {
+            return;
+        };
+        let Some((_, _, data)) = heap.strides else {
+            panic!("view heap should allocate strides table");
+        };
+        if !HostHeap::opt_view_mirror() || heap.dynamic == 0 {
+            return;
+        }
+        let slot = heap.count;
+        if slot >= victory_shader::emit::SLOT_STRIDES_COUNT {
+            return;
+        }
+        heap.write_dyn_stride(slot, 16);
+        // SAFETY: `slot` is within `SLOT_STRIDES_COUNT` and exclusively owned in this test.
+        unsafe {
+            let ptr = (data as *mut u32).add(slot as usize);
+            assert_eq!(ptr.read_volatile(), 16);
+            // Sentinel write to verify an identical value skips the WC store.
+            ptr.write_volatile(999);
+            heap.write_dyn_stride(slot, 16);
+            assert_eq!(ptr.read_volatile(), 999);
+            heap.write_dyn_stride(slot, 32);
+            assert_eq!(ptr.read_volatile(), 32);
+            heap.write_dyn_stride(slot, 0);
+            assert_eq!(ptr.read_volatile(), 0);
+            ptr.write_volatile(777);
+            heap.write_dyn_stride(slot, 0);
+            assert_eq!(ptr.read_volatile(), 777);
+        }
     }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.

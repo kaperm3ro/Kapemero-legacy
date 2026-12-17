@@ -1955,72 +1955,82 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 }
 
 impl State {
+    /// Clears all draw state while retaining allocated `Vec`/`HashMap`/arena
+    /// capacities for recycled command lists and resets. Any unreleased
+    /// dynamic descriptor slots are returned cleanly.
+    /// Adapted from CNF Larp / DanShag/deVIant (`LARP_OPT_LIST_REUSE`, GPL-3.0-or-later).
+    pub(crate) fn recycle_clear(&mut self) {
+        if !self.dynamic.is_empty() {
+            if crate::descriptor::batch_free() {
+                crate::descriptor::release_dynamic_batch(&self.dynamic, true);
+            } else {
+                for &(heap, first, n) in &self.dynamic {
+                    crate::descriptor::release_dynamic(heap, first, n, true);
+                }
+            }
+            self.dynamic.clear();
+        }
+        self.pipeline = 0;
+        self.heaps = [0; 2];
+        self.graphics.clear();
+        self.compute.clear();
+        self.vertex = [VertexView::default(); 32];
+        self.index = IndexView::default();
+        self.targets.clear();
+        self.depth = 0;
+        self.depth_state = 0;
+        self.topology = 0;
+        self.topology_set = false;
+        self.target_handles.clear();
+        self.depth_handle = 0;
+        self.targets_set = false;
+        self.targets_ready.set(None);
+        self.heap_buffers_done.set((0, 0));
+        self.host_targets = None;
+        self.viewports.clear();
+        self.scissors.clear();
+        self.blend = None;
+        self.stencil = None;
+        self.depth_bounds = None;
+        self.window = None;
+        self.batch = None;
+        #[cfg(feature = "diagnostics")]
+        self.user.clear();
+        self.ambient_tables.clear();
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        self.host_heaps_set = false;
+        self.fresh_tables.clear();
+        self.fresh_tables_content.clear();
+        self.direct_ready_gen = self.direct_ready_gen.wrapping_add(1);
+        self.root_srv_slots.clear();
+        self.root_uav_slots.clear();
+        self.emu_batch.clear();
+        self.emu_batch_scratch.clear();
+        self.emu_flat_binds.clear();
+        self.emu_flat_consts.clear();
+        self.emu_cs_flat_binds.clear();
+        self.emu_cs_flat_consts.clear();
+        self.emu_last_bound_pso = 0;
+        self.emu_last_kept = [0; 5];
+        self.emu_packed = false;
+        self.emu_packed_est = 0;
+        self.emu_bank = 0;
+        self.emu_bank_cursor = 0;
+        self.host_blend = None;
+        self.host_stencil = None;
+        self.host_depth_bounds = None;
+        self.tables_gone = false;
+        self.recording = 0;
+        self.state_cache.invalidate_all();
+        self.dispatch_grid = None;
+    }
+
     pub(crate) fn reset(&mut self, pipeline: This) {
         if crate::live_off!(crate::switch::LiveFlag::ResetReuse, "VICTORY_RESET_REUSE") {
-            if !self.dynamic.is_empty() {
-                if crate::descriptor::batch_free() {
-                    crate::descriptor::release_dynamic_batch(&self.dynamic, true);
-                } else {
-                    for &(heap, first, n) in &self.dynamic {
-                        crate::descriptor::release_dynamic(heap, first, n, true);
-                    }
-                }
-                self.dynamic.clear();
-            }
+            self.recycle_clear();
             self.pipeline = pipeline as usize;
-            self.heaps = [0; 2];
-            self.graphics.clear();
-            self.compute.clear();
-            self.vertex = [VertexView::default(); 32];
-            self.index = IndexView::default();
-            self.targets.clear();
-            self.depth = 0;
-            self.depth_state = 0;
-            self.topology = 0;
-            self.topology_set = false;
-            self.target_handles.clear();
-            self.depth_handle = 0;
-            self.targets_set = false;
-            self.targets_ready.set(None);
-            self.heap_buffers_done.set((0, 0));
-            self.host_targets = None;
-            self.viewports.clear();
-            self.scissors.clear();
-            self.blend = None;
-            self.stencil = None;
-            self.depth_bounds = None;
-            self.window = None;
-            self.batch = None;
-            #[cfg(feature = "diagnostics")]
-            self.user.clear();
-            self.ambient_tables.clear();
-            self.host_pipeline = 0;
-            self.host_roots = [0; 2];
-            self.host_heaps = [0; 2];
-            self.host_heaps_set = false;
-            self.fresh_tables.clear();
-            self.fresh_tables_content.clear();
-            self.direct_ready_gen = self.direct_ready_gen.wrapping_add(1);
-            self.root_srv_slots.clear();
-            self.root_uav_slots.clear();
-            self.emu_batch.clear();
-            self.emu_batch_scratch.clear();
-            self.emu_flat_binds.clear();
-            self.emu_flat_consts.clear();
-            self.emu_cs_flat_binds.clear();
-            self.emu_cs_flat_consts.clear();
-            self.emu_last_bound_pso = 0;
-            self.emu_last_kept = [0; 5];
-            self.emu_packed = false;
-            self.emu_packed_est = 0;
-            self.emu_bank = 0;
-            self.emu_bank_cursor = 0;
-            self.host_blend = None;
-            self.host_stencil = None;
-            self.host_depth_bounds = None;
-            self.tables_gone = false;
-            self.recording = 0;
-            self.state_cache.invalidate_all();
             return;
         }
         *self = State::default();
@@ -9804,5 +9814,37 @@ mod record_hash_tests {
         buf[3 * 8 + 1] = tmp.0;
         buf[3 * 8 + 2] = tmp.1;
         assert_ne!(super::hash_table_fast64(base, 16), h_orig);
+    }
+
+    #[test]
+    fn state_recycle_clear_clears_fields_and_preserves_capacity() {
+        let mut s = super::State::default();
+        s.pipeline = 0x1234;
+        s.heaps = [0x10, 0x20];
+        s.graphics.push(super::Root::View(7));
+        s.targets.push(0x99);
+        s.host_pipeline = 0x5678;
+        s.host_heaps_set = true;
+        s.tables_gone = true;
+        s.recording = 42;
+        s.dispatch_grid = Some([4, 2, 1]);
+        s.heap_buffers_done.set((9, 0x8000));
+        let cap_g = s.graphics.capacity();
+        let cap_t = s.targets.capacity();
+        let gen_before = s.direct_ready_gen;
+        s.recycle_clear();
+        assert_eq!(s.pipeline, 0);
+        assert_eq!(s.heaps, [0, 0]);
+        assert!(s.graphics.is_empty());
+        assert!(s.targets.is_empty());
+        assert_eq!(s.graphics.capacity(), cap_g);
+        assert_eq!(s.targets.capacity(), cap_t);
+        assert_eq!(s.host_pipeline, 0);
+        assert!(!s.host_heaps_set);
+        assert!(!s.tables_gone);
+        assert_eq!(s.recording, 0);
+        assert_eq!(s.dispatch_grid, None);
+        assert_eq!(s.heap_buffers_done.get(), (0, 0));
+        assert_eq!(s.direct_ready_gen, gen_before.wrapping_add(1));
     }
 }

@@ -681,10 +681,42 @@ pub fn wait_for_previous() {
     }
 }
 
+/// Determines whether process shutdown should use `std::process::exit(0)` (so
+/// LLVM's `atexit` PGO runtime flushes `.profraw` cleanly) with a hard
+/// `TerminateProcess` failsafe watchdog instead of immediate `TerminateProcess`.
+/// Enabled automatically when `LLVM_PROFILE_FILE` is non-empty, or explicitly via
+/// `VICTORY_PGO_FLUSH=1`; `VICTORY_PGO_FLUSH=0` always disables.
+fn should_pgo_clean_exit(
+    pgo_flush_env: Option<&std::ffi::OsStr>,
+    llvm_profile_env: Option<&std::ffi::OsStr>,
+) -> bool {
+    if let Some(v) = pgo_flush_env {
+        return v != "0" && !v.eq_ignore_ascii_case("off") && !v.eq_ignore_ascii_case("false");
+    }
+    llvm_profile_env.is_some_and(|v| !v.is_empty())
+}
+
 fn end() {
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     victory_gpu::pipeline::save_pipeline_cache();
+
+    let clean_pgo = should_pgo_clean_exit(
+        std::env::var_os("VICTORY_PGO_FLUSH").as_deref(),
+        std::env::var_os("LLVM_PROFILE_FILE").as_deref(),
+    );
+    if clean_pgo {
+        tracing::info!("lifecycle: orderly exit enabled for PGO profile flush (5s TerminateProcess failsafe)");
+        let _ = std::thread::Builder::new()
+            .name("pgo-exit-watchdog".into())
+            .spawn(|| {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                // SAFETY: failsafe hard termination if CRT/DLL teardown stalls.
+                unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+            });
+        std::process::exit(0);
+    }
+
     // SAFETY: ends this process, as the console ends a suspended title.
     unsafe { TerminateProcess(GetCurrentProcess(), 0) };
 }
@@ -923,5 +955,16 @@ mod tests {
         }
         let seen = COMMANDS.with(|c| c.borrow().clone());
         assert_eq!(seen, [wm::SC_MINIMIZE as usize]);
+    }
+
+    #[test]
+    fn pgo_clean_exit_policy_honors_env_overrides() {
+        use std::ffi::OsStr;
+        assert!(!should_pgo_clean_exit(None, None));
+        assert!(!should_pgo_clean_exit(None, Some(OsStr::new(""))));
+        assert!(should_pgo_clean_exit(None, Some(OsStr::new("target/pgo/raw/pgo_%p.profraw"))));
+        assert!(should_pgo_clean_exit(Some(OsStr::new("1")), None));
+        assert!(!should_pgo_clean_exit(Some(OsStr::new("0")), Some(OsStr::new("foo.profraw"))));
+        assert!(!should_pgo_clean_exit(Some(OsStr::new("off")), Some(OsStr::new("foo.profraw"))));
     }
 }

@@ -1956,12 +1956,40 @@ fn diagnose_refused_emu_mesh_gfx(
     );
 }
 
+/// Parses `VICTORY_ROOT_SIGNATURE_CACHE`: enabled by default, `0` disables.
+fn parse_root_signature_cache(val: Option<&std::ffi::OsStr>) -> bool {
+    val.is_none_or(|v| v != "0")
+}
+
+/// Whether identical serialized D3D12 root signatures are deduplicated per device
+/// (`VICTORY_ROOT_SIGNATURE_CACHE=0` disables).
+/// Ported from DanShag/deVIant (`ee980e4`, GPL-3.0-or-later).
+fn root_signature_cache_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| parse_root_signature_cache(std::env::var_os("VICTORY_ROOT_SIGNATURE_CACHE").as_deref()))
+}
+
+struct CachedRoot(ID3D12RootSignature);
+// SAFETY: `ID3D12RootSignature` is immutable after creation and free-threaded in D3D12.
+unsafe impl Send for CachedRoot {}
+
 fn root_signature(
     device: &ID3D12Device,
     params: &[D3D12_ROOT_PARAMETER1],
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
+    use std::collections::HashMap;
+    use std::sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use windows::core::Interface;
+
+    static CACHE: Mutex<Option<HashMap<(usize, Vec<u8>), CachedRoot>>> = Mutex::new(None);
+    static UNIQUE: AtomicUsize = AtomicUsize::new(0);
+    static REUSED: AtomicUsize = AtomicUsize::new(0);
+
     let input = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
@@ -1983,7 +2011,7 @@ fn root_signature(
     };
     // SAFETY: the description points at live arrays; the blob is read in
     // full before it is released.
-    unsafe {
+    let bytes = unsafe {
         let mut blob: Option<ID3DBlob> = None;
         let mut error: Option<ID3DBlob> = None;
         if let Err(e) = D3D12SerializeVersionedRootSignature(&desc, &mut blob, Some(&mut error)) {
@@ -1997,10 +2025,58 @@ fn root_signature(
             return Err(e);
         }
         let blob = blob.ok_or_else(windows::core::Error::empty)?;
-        let bytes =
-            std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
-        Ok((device.CreateRootSignature(0, bytes)?, bytes.to_vec()))
+        std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize())
+            .to_vec()
+    };
+
+    if !root_signature_cache_on() {
+        let _lib = super::library::one_call();
+        // SAFETY: `bytes` is a freshly serialized D3D12 root signature blob.
+        return unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &bytes) }
+            .map(|rs| (rs, bytes));
     }
+
+    let device_key = device.as_raw() as usize;
+    let lookup_key = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(HashMap::new);
+        let lookup_key = (device_key, bytes);
+        if let Some(existing) = map.get(&lookup_key) {
+            let reused = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+            if matches!(reused, 1 | 256 | 512 | 1024 | 1500) {
+                tracing::info!(
+                    unique = UNIQUE.load(Ordering::Relaxed),
+                    reused,
+                    "root signature cache hits (VICTORY_ROOT_SIGNATURE_CACHE)"
+                );
+            }
+            return Ok((existing.0.clone(), lookup_key.1));
+        }
+        lookup_key
+    };
+
+    // Keep strict lock ordering `CALLING -> CACHE` across D3D12 root/library creation.
+    let _lib = super::library::one_call();
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let map = cache.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&lookup_key) {
+        let reused = REUSED.fetch_add(1, Ordering::Relaxed) + 1;
+        if matches!(reused, 1 | 256 | 512 | 1024 | 1500) {
+            tracing::info!(
+                unique = UNIQUE.load(Ordering::Relaxed),
+                reused,
+                "root signature cache hits (VICTORY_ROOT_SIGNATURE_CACHE)"
+            );
+        }
+        return Ok((existing.0.clone(), lookup_key.1));
+    }
+
+    // SAFETY: `lookup_key.1` is a freshly serialized D3D12 root signature blob.
+    let created = unsafe { device.CreateRootSignature::<ID3D12RootSignature>(0, &lookup_key.1) }?;
+    let bytes_out = lookup_key.1.clone();
+    map.insert(lookup_key, CachedRoot(created.clone()));
+    UNIQUE.fetch_add(1, Ordering::Relaxed);
+    Ok((created, bytes_out))
 }
 
 #[cfg(test)]
@@ -2509,6 +2585,30 @@ mod tests {
         for other in [0x00, 0x15, 0x54, 0x55, 0x94, 0x114, 0x194] {
             assert_eq!(host_static_sampler_filter(other, true), other);
             assert_eq!(host_static_sampler_filter(other, false), other);
+        }
+    }
+
+    #[test]
+    fn root_signature_deduplicates_identical_blobs_on_same_device() {
+        use std::ffi::OsStr;
+        use windows::core::Interface;
+
+        assert!(parse_root_signature_cache(None));
+        assert!(parse_root_signature_cache(Some(OsStr::new("1"))));
+        assert!(!parse_root_signature_cache(Some(OsStr::new("0"))));
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        // Inbox Windows 10 d3d12.dll (without Agility SDK beside the test binary)
+        // rejects SM 6.6 bindless flags 0xC00 with E_INVALIDARG; skip live check then.
+        let Ok((a, bytes_a)) = root_signature(&host.device, &[], &[], true) else {
+            return;
+        };
+        let (b, bytes_b) = root_signature(&host.device, &[], &[], true).expect("root sig B");
+        assert_eq!(bytes_a, bytes_b);
+        if root_signature_cache_on() {
+            assert_eq!(a.as_raw(), b.as_raw());
         }
     }
 }
