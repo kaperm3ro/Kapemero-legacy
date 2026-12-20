@@ -39,8 +39,9 @@ Maintained by **Kaper (`kaperm3ro`)**.
 
 1. **Sandy Bridge ISA Compatibility (`crates/kapemero-isa`):** Lowers unsupported console x86-64 instructions (AVX2, FMA3, F16C, BMI1/2, MOVBE, LZCNT/TZCNT) via static in-place patches and +/-2 GiB W^X code caves, backed by a lock-free XSTATE VEH fallback. Host crates compile strictly with `-C target-cpu=sandybridge` (31/31 silicon tests passing, Wave 7).
 2. **Legacy HDD & 16 GB RAM Streaming (`crates/kapemero-hdd`, DirectStorage & XMem):** Auto-detects rotational HDDs to activate serialized platter reads, 512 KiB singleflight slabs, a C-LOOK elevator scheduler, and persistent SSD caching. Pairs this with `libdeflate 1.26.1` decompression, all 4 console DirectStorage priority classes (including realtime), write-watched large allocations (`VICTORY_ALLOC_WATCHED_KB`), allocator capping (`VICTORY_LISTS_PER_ALLOCATOR=16`), and shared GPU aperture back-off (`VICTORY_SEGMENT_TIGHT=85`).
-3. **Polaris / RX 580 D3D12 Translation (`victory-gpu` & `victory-shader`):** Emulates mesh shading on GCN 4.0, protects GPU-written mipmaps (`VICTORY_KEEP_GPU_WRITTEN=1`) and placed GPU-to-GPU copies (`VICTORY_PLACED_COPIED=1`) to eliminate black character faces, fixes `UNKNOWN` RTV/DSV formats on typeless host copies (#3436), validates typed buffer SRV/UAV formats against real D3D12 `CheckFeatureSupport` (#4179), reduces CPU comparison/recording overhead (`VICTORY_CARD_COMPARE_EVERY=30`, `VICTORY_OPT_VIEW_MIRROR=1`, `VICTORY_OPT_LIST_REUSE=1`, `VICTORY_OPT_RELEASE_HELD=1`), and deduplicates D3D12 root signatures (`VICTORY_ROOT_SIGNATURE_CACHE=1`).
-4. **Audio Subsystem (`victory-hle`):** Enables Windows MMCSS thread scheduling (`VICTORY_AUDIO_MMCSS=1`), async Opus/DSP worker threads, and full `XApuState` phone audio conversion.
+3. **Polaris / RX 580 D3D12 Translation (`victory-gpu` & `victory-shader`):** Emulates mesh shading on GCN 4.0 with **Mesh-as-Vertex-Shader (`VICTORY_MESH_VS`)**, protects GPU-written mipmaps (`VICTORY_KEEP_GPU_WRITTEN=1`) and placed GPU-to-GPU copies (`VICTORY_PLACED_COPIED=1`) to eliminate black character faces, fixes `UNKNOWN` RTV/DSV formats on typeless host copies (#3436), validates typed buffer SRV/UAV formats against real D3D12 `CheckFeatureSupport` (#4179), reduces CPU comparison/recording overhead (`VICTORY_CARD_COMPARE_EVERY=30`, `VICTORY_OPT_VIEW_MIRROR=1`, `VICTORY_OPT_LIST_REUSE=1`, `VICTORY_OPT_RELEASE_HELD=1`, `VICTORY_PRELUDE_BATCH=1`), tightens 8 GB VRAM residency to cut PCIe/DDR3 spill (`-1.06 GB` shared RAM), deduplicates D3D12 root signatures (`VICTORY_ROOT_SIGNATURE_CACHE=1`), and supports **Same-Card Optical Flow Frame Generation (`VICTORY_IGPU_FG=2|3`)** (~2.0 ms GPU cost in 3D on RX 580).
+4. **Native GUI Launcher (`apps/victory/src/bin/kapemero-launcher.rs`):** Zero-dependency Win32 launcher (`kapemero-launcher.exe`) with 1-click graphics profiles, live `@fg=1|2|3` FrameGen control, safe GPU ms pass tuning, non-Admin & `D3D12Core.dll` health checks, and built-in benchmark reporting.
+5. **Audio Subsystem (`victory-hle`):** Enables Windows MMCSS thread scheduling (`VICTORY_AUDIO_MMCSS=1`), async Opus/DSP worker threads, and full `XApuState` phone audio conversion.
 
 ## Validated Baseline (v0.1.0-alpha)
 
@@ -93,7 +94,7 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 ```powershell
 cargo test --release -p kapemero-isa --lib
 cargo test --release -p kapemero-hdd
-cargo build --release -p victory
+cargo build --release -p victory --bin victory --bin kapemero-launcher
 ```
 
 ## Documentation & Archive
