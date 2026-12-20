@@ -127,6 +127,7 @@ $envMap = [ordered]@{
     VICTORY_MESH_VS                   = '1'
     VICTORY_PRELUDE_BATCH             = '1'
     VICTORY_INDIRECT_SINGLE_FAST      = '1'
+    VICTORY_RESIDENCY                 = '1'
     VICTORY_RESIDENCY_PRIORITY        = '1'
     VICTORY_DSTORAGE_INFLATE_CACHE_MB = '32'
     VICTORY_ADAPTIVE_MIPS             = '0'
@@ -156,6 +157,7 @@ $envMap = [ordered]@{
 switch ($Case) {
     'A0_Baseline' {
         $envMap['VICTORY_INDIRECT_SINGLE_FAST']      = '0'
+        $envMap['VICTORY_RESIDENCY']                 = '0'
         $envMap['VICTORY_RESIDENCY_PRIORITY']        = '0'
         $envMap['VICTORY_DSTORAGE_INFLATE_CACHE_MB'] = '0'
         $envMap['VICTORY_PRELUDE_BATCH']             = '0'
@@ -248,13 +250,18 @@ $vcAfter = Get-DirStats $victoryCacheDir
 $dxAfter = Get-DirStats $amdDxCacheDir
 $cacheOk = ($vcAfter.MB -ge ($vcBefore.MB * 0.95))
 
-# 5. Stream-parse stderr log for steady-state 3D telemetry, memory slope, FG, and LRU stats.
+# 5. Stream-parse stderr log for steady-state 3D telemetry, post-3D memory slope, FG, and LRU stats.
 $warmFps   = New-Object System.Collections.Generic.List[double]
 $warmMs    = New-Object System.Collections.Generic.List[double]
 $warmPrep  = New-Object System.Collections.Generic.List[double]
 $warmGpu   = New-Object System.Collections.Generic.List[double]
 $warmDraws = New-Object System.Collections.Generic.List[double]
-$coldN     = 0
+$coldFps   = New-Object System.Collections.Generic.List[double]
+$coldMs    = New-Object System.Collections.Generic.List[double]
+$coldPrep  = New-Object System.Collections.Generic.List[double]
+$coldGpu   = New-Object System.Collections.Generic.List[double]
+$coldDraws = New-Object System.Collections.Generic.List[double]
+$seen3d    = $false
 $commitSeries = New-Object System.Collections.Generic.List[double]
 $peakCommit = 0.0
 $peakShared = 0.0
@@ -264,6 +271,7 @@ $dstorageHit = $null
 $vsMeshN    = 0
 $errorsN    = 0
 
+$inv    = [System.Globalization.CultureInfo]::InvariantCulture
 $ansiRx = [regex]'\x1B\[[0-9;]*[A-Za-z]'
 $fpsRx  = [regex]'([0-9]+\.[0-9]+)\s+fps,\s+([0-9]+\.[0-9]+)\s+ms/frame\s+\(([0-9]+\.[0-9]+)\s+preparing:.*?; ([0-9]+\.[0-9]+)\s+on the GPU;.*?\),\s+([0-9]+)\s+draws/frame.*?\(([0-9]+)\s+being made\)'
 
@@ -272,99 +280,118 @@ try {
     while ($null -ne ($raw = $reader.ReadLine())) {
         $line = $ansiRx.Replace($raw, '')
         if ($line -match 'vs_mesh=true') { $vsMeshN++ }
-        if ($line -match 'ERROR|panicked|0x887A|0xC000001D') { $errorsN++ }
+        if ($line -match 'ERROR|panicked|0x887A|0xC000001D|0xc0000005') { $errorsN++ }
 
         $m = $fpsRx.Match($line)
         if ($m.Success) {
             $draws = [int]$m.Groups[5].Value
             $bm    = [int]$m.Groups[6].Value
             if ($draws -ge 500) {
+                $seen3d = $true
                 if ($bm -eq 0) {
-                    $warmFps.Add([double]$m.Groups[1].Value)
-                    $warmMs.Add([double]$m.Groups[2].Value)
-                    $warmPrep.Add([double]$m.Groups[3].Value)
-                    $warmGpu.Add([double]$m.Groups[4].Value)
+                    $warmFps.Add([double]::Parse($m.Groups[1].Value, $inv))
+                    $warmMs.Add([double]::Parse($m.Groups[2].Value, $inv))
+                    $warmPrep.Add([double]::Parse($m.Groups[3].Value, $inv))
+                    $warmGpu.Add([double]::Parse($m.Groups[4].Value, $inv))
                     $warmDraws.Add([double]$draws)
                 } else {
-                    $coldN++
+                    $coldFps.Add([double]::Parse($m.Groups[1].Value, $inv))
+                    $coldMs.Add([double]::Parse($m.Groups[2].Value, $inv))
+                    $coldPrep.Add([double]::Parse($m.Groups[3].Value, $inv))
+                    $coldGpu.Add([double]::Parse($m.Groups[4].Value, $inv))
+                    $coldDraws.Add([double]$draws)
                 }
             }
         }
         if ($line -match 'mem/io 60s') {
             if ($line -match 'commit=([0-9]+)MB') {
-                $c = [double]$Matches[1]
-                $commitSeries.Add($c)
+                $c = [double]::Parse($Matches[1], $inv)
+                if ($seen3d) { $commitSeries.Add($c) }
                 if ($c -gt $peakCommit) { $peakCommit = $c }
             }
             if ($line -match 'shared=([0-9]+)MB') {
-                $s = [double]$Matches[1]
+                $s = [double]::Parse($Matches[1], $inv)
                 if ($s -gt $peakShared) { $peakShared = $s }
             }
         } elseif ($line -match 'RAM/VRAM census') {
             if ($line -match 'proc_priv=([0-9]+)MB') {
-                $c = [double]$Matches[1]
+                $c = [double]::Parse($Matches[1], $inv)
                 if ($c -gt $peakCommit) { $peakCommit = $c }
             }
             if ($line -match 'sh=([0-9]+)MB') {
-                $s = [double]$Matches[1]
+                $s = [double]::Parse($Matches[1], $inv)
                 if ($s -gt $peakShared) { $peakShared = $s }
             }
         }
         if ($line -match 'same-card FG:.*GPU ([0-9]+\.[0-9]+) ms per in-between') {
-            $fgGpuMs = [double]$Matches[1]
+            $fgGpuMs = [double]::Parse($Matches[1], $inv)
         }
         if ($line -match 'same-card FG:\s*([0-9]+\.[0-9]+)\s*% of pixels fell back') {
-            $fgFallback = [double]$Matches[1]
+            $fgFallback = [double]::Parse($Matches[1], $inv)
         }
         if ($line -match 'dstorage: sharded zlib LRU cache stats.*hit_pct=([0-9]+\.[0-9]+)%') {
-            $dstorageHit = [double]$Matches[1]
+            $dstorageHit = [double]::Parse($Matches[1], $inv)
         }
     }
 } finally {
     $reader.Dispose()
 }
 
+$coldN = $coldFps.Count
+$coldOnly = ($warmFps.Count -eq 0 -and $coldN -gt 0)
+$useFps   = if ($coldOnly) { $coldFps }   else { $warmFps }
+$useMs    = if ($coldOnly) { $coldMs }    else { $warmMs }
+$usePrep  = if ($coldOnly) { $coldPrep }  else { $warmPrep }
+$useGpu   = if ($coldOnly) { $coldGpu }   else { $warmGpu }
+$useDraws = if ($coldOnly) { $coldDraws } else { $warmDraws }
+
 $meanFps = 0.0; $medianFps = 0.0; $minFps = 0.0; $maxFps = 0.0
 $meanMs = 0.0; $p95Ms = 0.0; $p99Ms = 0.0; $meanPrep = 0.0; $meanGpu = 0.0; $meanDraws = 0
-if ($warmFps.Count -gt 0) {
-    $sf = [double[]]$warmFps.ToArray(); [Array]::Sort($sf)
-    $sm = [double[]]$warmMs.ToArray();  [Array]::Sort($sm)
-    $meanFps   = [math]::Round(($warmFps | Measure-Object -Average).Average, 2)
+if ($useFps.Count -gt 0) {
+    $sf = [double[]]$useFps.ToArray(); [Array]::Sort($sf)
+    $sm = [double[]]$useMs.ToArray();  [Array]::Sort($sm)
+    $meanFps   = [math]::Round(($useFps | Measure-Object -Average).Average, 2)
     $medianFps = [math]::Round((Get-Percentile $sf 0.50), 2)
     $minFps    = [math]::Round($sf[0], 2)
     $maxFps    = [math]::Round($sf[$sf.Count - 1], 2)
-    $meanMs    = [math]::Round(($warmMs | Measure-Object -Average).Average, 1)
+    $meanMs    = [math]::Round(($useMs | Measure-Object -Average).Average, 1)
     $p95Ms     = [math]::Round((Get-Percentile $sm 0.95), 1)
     $p99Ms     = [math]::Round((Get-Percentile $sm 0.99), 1)
-    $meanPrep  = [math]::Round(($warmPrep | Measure-Object -Average).Average, 1)
-    $meanGpu   = [math]::Round(($warmGpu | Measure-Object -Average).Average, 1)
-    $meanDraws = [int][math]::Round(($warmDraws | Measure-Object -Average).Average, 0)
+    $meanPrep  = [math]::Round(($usePrep | Measure-Object -Average).Average, 1)
+    $meanGpu   = [math]::Round(($useGpu | Measure-Object -Average).Average, 1)
+    $meanDraws = [int][math]::Round(($useDraws | Measure-Object -Average).Average, 0)
 }
 
-# Memory leak slope after 10-minute warm-up (commit samples are 1/min).
+# Post-3D steady-state memory leak slope (ignores boot loading ramp before 3D world entry).
 $memSlope = 0.0
-if ($commitSeries.Count -ge 15) {
-    $startIdx = 10
+if ($commitSeries.Count -ge 12) {
+    $startIdx = 5
     $endIdx   = $commitSeries.Count - 1
     $memSlope = [math]::Round(($commitSeries[$endIdx] - $commitSeries[$startIdx]) / ($endIdx - $startIdx), 2)
 } elseif ($commitSeries.Count -ge 2) {
     $memSlope = [math]::Round(($commitSeries[$commitSeries.Count - 1] - $commitSeries[0]) / ($commitSeries.Count - 1), 2)
 }
 
+function Fmt-Inv($v, [string]$fmt) {
+    if ($null -eq $v) { return '' }
+    return ([double]$v).ToString($fmt, $inv)
+}
+
+$modeTag = if ($coldOnly) { 'Cold-Compiling' } else { 'Warm' }
 $reportLines = @(
     "=== KAPEMERO-LEGACY A/B REPORT ($Case) ===",
     "Timestamp        : $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')",
     "Binary           : $VictoryExe",
     "SHA-256          : $sha256",
-    "Duration         : $durationS s | ExitCode: $exitCode",
-    "Victory Cache    : $($vcBefore.MB) MB ($($vcBefore.Count)) -> $($vcAfter.MB) MB ($($vcAfter.Count)) [Intact=$cacheOk]",
-    "AMD DxCache      : $($dxBefore.MB) MB ($($dxBefore.Count)) -> $($dxAfter.MB) MB ($($dxAfter.Count))",
-    "Warm 3D Samples  : n=$($warmFps.Count) (cold skipped=$coldN) | avg draws=$meanDraws",
-    "3D FPS (Warm)    : mean=$meanFps | median=$medianFps | min=$minFps | max=$maxFps",
-    "Frametime (Warm) : mean=$meanMs ms | p95=$p95Ms ms | p99=$p99Ms ms | CPU prep=$meanPrep ms | GPU=$meanGpu ms",
-    "Memory Peak      : Commit=$peakCommit MB | DDR3 Shared Spill=$peakShared MB | Slope=$memSlope MB/min (n=$($commitSeries.Count))",
-    "DStorage LRU Hit : $(if ($null -ne $dstorageHit) { "$dstorageHit%" } else { 'n/a' })",
-    "FrameGen         : GPU=$(if ($null -ne $fgGpuMs) { "$fgGpuMs ms" } else { 'off/n/a' }) | Fallback=$(if ($null -ne $fgFallback) { "$fgFallback%" } else { 'n/a' })",
+    "Duration         : $(Fmt-Inv $durationS 'F1') s | ExitCode: $exitCode",
+    "Victory Cache    : $(Fmt-Inv $vcBefore.MB 'F2') MB ($($vcBefore.Count)) -> $(Fmt-Inv $vcAfter.MB 'F2') MB ($($vcAfter.Count)) [Intact=$cacheOk]",
+    "AMD DxCache      : $(Fmt-Inv $dxBefore.MB 'F2') MB ($($dxBefore.Count)) -> $(Fmt-Inv $dxAfter.MB 'F2') MB ($($dxAfter.Count))",
+    "3D Samples       : n=$($useFps.Count) [$modeTag] (warm=$($warmFps.Count), cold=$coldN) | avg draws=$meanDraws",
+    "3D FPS ($modeTag) : mean=$(Fmt-Inv $meanFps 'F2') | median=$(Fmt-Inv $medianFps 'F2') | min=$(Fmt-Inv $minFps 'F2') | max=$(Fmt-Inv $maxFps 'F2')",
+    "Frametime        : mean=$(Fmt-Inv $meanMs 'F1') ms | p95=$(Fmt-Inv $p95Ms 'F1') ms | p99=$(Fmt-Inv $p99Ms 'F1') ms | CPU prep=$(Fmt-Inv $meanPrep 'F1') ms | GPU=$(Fmt-Inv $meanGpu 'F1') ms",
+    "Memory Peak      : Commit=$(Fmt-Inv $peakCommit 'F0') MB | DDR3 Shared Spill=$(Fmt-Inv $peakShared 'F0') MB | Post-3D Slope=$(Fmt-Inv $memSlope 'F2') MB/min (n=$($commitSeries.Count))",
+    "DStorage LRU Hit : $(if ($null -ne $dstorageHit) { "$(Fmt-Inv $dstorageHit 'F1')%" } else { 'n/a' })",
+    "FrameGen         : GPU=$(if ($null -ne $fgGpuMs) { "$(Fmt-Inv $fgGpuMs 'F1') ms" } else { 'off/n/a' }) | Fallback=$(if ($null -ne $fgFallback) { "$(Fmt-Inv $fgFallback 'F1')%" } else { 'n/a' })",
     "vs_mesh=true     : $vsMeshN pipelines",
     "Fatal/Errors     : $errorsN",
     "Note             : $Note",
@@ -376,26 +403,27 @@ $row = [pscustomobject]@{
     timestamp        = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
     case             = $Case
     binary_sha256    = $sha256.Substring(0, 12)
-    duration_s       = $durationS
+    duration_s       = (Fmt-Inv $durationS 'F1')
     exit_code        = $exitCode
     warm_n           = $warmFps.Count
     cold_skipped     = $coldN
-    mean_fps         = $meanFps
-    median_fps       = $medianFps
-    min_fps          = $minFps
-    max_fps          = $maxFps
-    mean_ms          = $meanMs
-    p95_ms           = $p95Ms
-    p99_ms           = $p99Ms
-    prep_ms          = $meanPrep
-    gpu_ms           = $meanGpu
+    cold_only        = $coldOnly
+    mean_fps         = (Fmt-Inv $meanFps 'F2')
+    median_fps       = (Fmt-Inv $medianFps 'F2')
+    min_fps          = (Fmt-Inv $minFps 'F2')
+    max_fps          = (Fmt-Inv $maxFps 'F2')
+    mean_ms          = (Fmt-Inv $meanMs 'F1')
+    p95_ms           = (Fmt-Inv $p95Ms 'F1')
+    p99_ms           = (Fmt-Inv $p99Ms 'F1')
+    prep_ms          = (Fmt-Inv $meanPrep 'F1')
+    gpu_ms           = (Fmt-Inv $meanGpu 'F1')
     mean_draws       = $meanDraws
-    peak_commit_mb   = $peakCommit
-    peak_shared_mb   = $peakShared
-    mem_slope_mb_min = $memSlope
-    fg_gpu_ms        = $fgGpuMs
-    fg_fallback_pct  = $fgFallback
-    dstorage_hit_pct = $dstorageHit
+    peak_commit_mb   = (Fmt-Inv $peakCommit 'F0')
+    peak_shared_mb   = (Fmt-Inv $peakShared 'F0')
+    mem_slope_mb_min = (Fmt-Inv $memSlope 'F2')
+    fg_gpu_ms        = (Fmt-Inv $fgGpuMs 'F1')
+    fg_fallback_pct  = (Fmt-Inv $fgFallback 'F1')
+    dstorage_hit_pct = (Fmt-Inv $dstorageHit 'F1')
     vs_mesh          = $vsMeshN
     errors           = $errorsN
     cache_ok         = $cacheOk

@@ -1,9 +1,19 @@
-//! Sharded bounded in-memory LRU cache for file-backed DirectStorage `zlib`
-//! inflation requests (adapted from OceanDrive `e97430d1`, GPL-3.0).
+//! Sharded bounded, scan-resistant in-memory LRU cache for file-backed DirectStorage
+//! `zlib` inflation requests (adapted from OceanDrive `e97430d1`, GPL-3.0).
 //!
 //! Operates *above* `kapemero-hdd` (`HddSlabCache` and `SsdStreamCache`) without
 //! altering either: hot repeated `zlib` chunks hit RAM in nanoseconds without
 //! filesystem syscalls, HDD platter seeks, or `libdeflate` CPU work on 4C/8T.
+//!
+//! **Scan-resistance (informed by v0.2.0 A1/A3 telemetry):**
+//! GTA VI streams >120k unique sequential chunks (256 KiB–2 MiB) that are already
+//! served at 99.8% hit rate by `kapemero-hdd`'s 23 GB SSD Stream Cache. Without
+//! admission filtering, inserting every miss caused 121,793 evictions and 7.7% hit
+//! rate. Each shard now enforces:
+//!   1. `MAX_ENTRY_BYTES = 128 KiB` cap (large streaming chunks bypass RAM cache).
+//!   2. A 256-slot ghost fingerprint ring (2 KiB/shard, 32 KiB total): a chunk is
+//!      only copied (`Arc::from`) and admitted on its **2nd sighting**, eliminating
+//!      one-shot scan pollution and heap copy churn.
 //!
 //! Configured via `VICTORY_DSTORAGE_INFLATE_CACHE_MB` (default `32` MiB on
 //! 16 GB DDR3 legacy targets, `0` disables, capped at `128` MiB).
@@ -15,6 +25,8 @@ const SHARDS: usize = 16;
 const DEFAULT_MB: u64 = 32;
 const MAX_MB: u64 = 128;
 const MIB: usize = 1 << 20;
+const MAX_ENTRY_BYTES: usize = 128 * 1024;
+const GHOST_SLOTS: usize = 256;
 
 /// Unique identity of a file-backed pure-zlib DirectStorage read request.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -26,7 +38,7 @@ pub(crate) struct InflateKey {
 }
 
 impl InflateKey {
-    fn shard_index(&self) -> usize {
+    fn fingerprint(&self) -> u64 {
         let mut h = self
             .file_id
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
@@ -35,7 +47,12 @@ impl InflateKey {
         h ^= h >> 33;
         h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
         h ^= h >> 33;
-        (h as usize) & (SHARDS - 1)
+        // Reserve 0 for empty ghost slots.
+        if h == 0 { 1 } else { h }
+    }
+
+    fn shard_index(&self) -> usize {
+        (self.fingerprint() as usize) & (SHARDS - 1)
     }
 }
 
@@ -49,6 +66,8 @@ struct Shard {
     entries: Vec<Entry>,
     bytes: usize,
     tick: u64,
+    ghost: [u64; GHOST_SLOTS],
+    ghost_cursor: usize,
 }
 
 impl Shard {
@@ -57,6 +76,8 @@ impl Shard {
             entries: Vec::new(),
             bytes: 0,
             tick: 0,
+            ghost: [0; GHOST_SLOTS],
+            ghost_cursor: 0,
         }
     }
 
@@ -69,6 +90,17 @@ impl Shard {
             }
         }
         None
+    }
+
+    /// Returns `true` if `fp` was already seen in the ghost ring (2nd sighting -> admit),
+    /// otherwise records `fp` in the ring and returns `false` (skip 1st-seen one-shot scan).
+    fn note_seen_before(&mut self, fp: u64) -> bool {
+        if self.ghost.contains(&fp) {
+            return true;
+        }
+        self.ghost[self.ghost_cursor] = fp;
+        self.ghost_cursor = (self.ghost_cursor + 1) & (GHOST_SLOTS - 1);
+        false
     }
 
     /// Inserts `data` into this shard, evicting least-recently-used entries
@@ -119,32 +151,42 @@ impl Shard {
     }
 }
 
-/// Sharded bounded LRU cache instance.
+/// Sharded bounded scan-resistant LRU cache instance.
 pub(crate) struct InflateCache {
     shards: [Mutex<Shard>; SHARDS],
     shard_limit: usize,
+    entry_limit: usize,
     hits: AtomicU64,
     misses: AtomicU64,
     inserts: AtomicU64,
     evictions: AtomicU64,
+    skipped_scan: AtomicU64,
+    skipped_oversize: AtomicU64,
     live_bytes: AtomicU64,
 }
 
 impl InflateCache {
     pub(crate) fn new(total_bytes: usize) -> Self {
         let shard_limit = (total_bytes / SHARDS).max(1);
+        let entry_limit = shard_limit.min(MAX_ENTRY_BYTES);
         Self {
             shards: std::array::from_fn(|_| Mutex::new(Shard::new())),
             shard_limit,
+            entry_limit,
             hits: AtomicU64::new(0),
             misses: AtomicU64::new(0),
             inserts: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            skipped_scan: AtomicU64::new(0),
+            skipped_oversize: AtomicU64::new(0),
             live_bytes: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn get(&self, key: &InflateKey) -> Option<Arc<[u8]>> {
+        if key.dest_size as usize > self.entry_limit {
+            return None;
+        }
         let shard = &self.shards[key.shard_index()];
         let hit = shard.lock().unwrap_or_else(|e| e.into_inner()).get(key);
         if hit.is_some() {
@@ -158,6 +200,8 @@ impl InflateCache {
                     hit_pct = format_args!("{:.1}%", h as f64 * 100.0 / (h + m).max(1) as f64),
                     live_mib = format_args!("{live_mb:.1}"),
                     evictions = self.evictions.load(Ordering::Relaxed),
+                    skipped_scan = self.skipped_scan.load(Ordering::Relaxed),
+                    skipped_oversize = self.skipped_oversize.load(Ordering::Relaxed),
                     "dstorage: sharded zlib LRU cache stats"
                 );
             }
@@ -168,15 +212,24 @@ impl InflateCache {
     }
 
     pub(crate) fn put(&self, key: InflateKey, bytes: &[u8]) {
-        if bytes.is_empty() || bytes.len() > self.shard_limit {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() > self.entry_limit {
+            self.skipped_oversize.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let fp = key.fingerprint();
+        let shard = &self.shards[key.shard_index()];
+        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.note_seen_before(fp) {
+            drop(guard);
+            self.skipped_scan.fetch_add(1, Ordering::Relaxed);
             return;
         }
         let data: Arc<[u8]> = Arc::from(bytes);
-        let shard = &self.shards[key.shard_index()];
-        let (ev, added, removed) = shard
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .put(key, data, self.shard_limit);
+        let (ev, added, removed) = guard.put(key, data, self.shard_limit);
+        drop(guard);
         if added > 0 {
             self.inserts.fetch_add(1, Ordering::Relaxed);
             self.live_bytes.fetch_add(added as u64, Ordering::Relaxed);
@@ -192,13 +245,15 @@ impl InflateCache {
     }
 
     #[allow(dead_code)]
-    pub(crate) fn stats(&self) -> [u64; 5] {
+    pub(crate) fn stats(&self) -> [u64; 7] {
         [
             self.hits.load(Ordering::Relaxed),
             self.misses.load(Ordering::Relaxed),
             self.inserts.load(Ordering::Relaxed),
             self.evictions.load(Ordering::Relaxed),
             self.live_bytes.load(Ordering::Relaxed),
+            self.skipped_scan.load(Ordering::Relaxed),
+            self.skipped_oversize.load(Ordering::Relaxed),
         ]
     }
 }
@@ -225,7 +280,8 @@ pub(crate) fn global() -> Option<&'static InflateCache> {
             tracing::info!(
                 mb = bytes / MIB,
                 shards = SHARDS,
-                "dstorage: sharded in-memory zlib LRU cache active (VICTORY_DSTORAGE_INFLATE_CACHE_MB)"
+                max_entry_kib = MAX_ENTRY_BYTES / 1024,
+                "dstorage: scan-resistant sharded zlib LRU cache active (VICTORY_DSTORAGE_INFLATE_CACHE_MB)"
             );
             Some(InflateCache::new(bytes))
         })
@@ -236,57 +292,82 @@ pub(crate) fn global() -> Option<&'static InflateCache> {
 mod tests {
     use super::*;
 
-    fn key(id: u64, off: u64) -> InflateKey {
+    fn key(id: u64, off: u64, dest: u32) -> InflateKey {
         InflateKey {
             file_id: id,
             offset: off,
             source_size: 128,
-            dest_size: 256,
+            dest_size: dest,
         }
     }
 
     #[test]
-    fn hit_miss_and_strict_byte_cap() {
+    fn two_hit_admission_resists_one_shot_scan_pollution() {
         // 16 shards * 1024 bytes = 16 KiB total -> 1024 B per shard.
         let cache = InflateCache::new(16 * 1024);
-        let k1 = key(1, 0);
-        assert!(cache.get(&k1).is_none());
-        cache.put(k1, &[0xAB; 512]);
-        let got = cache.get(&k1).expect("cache hit");
-        assert_eq!(got.len(), 512);
-        assert!(got.iter().all(|&b| b == 0xAB));
+        let hot = key(1, 0, 512);
+        // 1st put records ghost fingerprint only (does not allocate/admit).
+        cache.put(hot, &[0xAA; 512]);
+        assert!(cache.get(&hot).is_none());
+        // 2nd put admits into LRU.
+        cache.put(hot, &[0xAA; 512]);
+        assert_eq!(cache.get(&hot).as_deref(), Some(&[0xAA; 512][..]));
 
-        // Oversized entry (> shard limit 1024 B) is cleanly ignored.
-        let k_big = key(1, 999);
-        cache.put(k_big, &[0xCD; 2048]);
-        assert!(cache.get(&k_big).is_none());
-
-        // Flood with 200 distinct entries of 600 B: total live bytes must never exceed budget.
-        for i in 0..200u64 {
-            cache.put(key(2, i * 4096), &[i as u8; 600]);
+        // Stream 100 unique one-shot chunks: none should evict `hot`!
+        for i in 1..=100u64 {
+            cache.put(key(99, i * 4096, 512), &[0x11; 512]);
         }
-        let st = cache.stats();
-        assert!(st[4] <= 16 * 1024, "live_bytes {} exceeded 16 KiB cap", st[4]);
-        assert!(st[3] > 0, "expected LRU evictions under flood");
+        assert_eq!(
+            cache.get(&hot).as_deref(),
+            Some(&[0xAA; 512][..]),
+            "one-shot sequential scan must not evict hot repeated chunk"
+        );
+        let [hits, _, inserts, evictions, live, skipped_scan, _] = cache.stats();
+        assert_eq!(hits, 2);
+        assert_eq!(inserts, 1);
+        assert_eq!(evictions, 0);
+        assert_eq!(live, 512);
+        assert_eq!(skipped_scan, 101);
     }
 
     #[test]
-    fn lru_evicts_oldest_not_recently_read() {
-        // Force two keys into the exact same shard by scanning offsets.
-        let cache = InflateCache::new(16 * 1024); // 1024 B per shard
-        let k1 = key(42, 0);
-        let target_shard = k1.shard_index();
-        let k2 = (1..1000u64).map(|o| key(42, o)).find(|k| k.shard_index() == target_shard).unwrap();
-        let k3 = (1001..2000u64).map(|o| key(42, o)).find(|k| k.shard_index() == target_shard).unwrap();
+    fn oversize_streaming_chunks_bypass_cache() {
+        let cache = InflateCache::new(32 * MIB);
+        let big = key(7, 0, (MAX_ENTRY_BYTES + 4096) as u32);
+        let buf = vec![0xCDu8; MAX_ENTRY_BYTES + 4096];
+        cache.put(big, &buf);
+        cache.put(big, &buf);
+        assert!(cache.get(&big).is_none());
+        let [_, _, inserts, _, live, _, skipped_oversize] = cache.stats();
+        assert_eq!(inserts, 0);
+        assert_eq!(live, 0);
+        assert_eq!(skipped_oversize, 2);
+    }
 
-        cache.put(k1, &[1u8; 400]);
-        cache.put(k2, &[2u8; 400]);
-        // Touch k1 so k2 becomes the least-recently-used entry.
-        assert!(cache.get(&k1).is_some());
-        // Inserting k3 (400 B) must evict k2 (keeping k1 + k3 = 800 <= 1024).
-        cache.put(k3, &[3u8; 400]);
-        assert!(cache.get(&k1).is_some(), "recently read k1 should survive");
-        assert!(cache.get(&k2).is_none(), "stale k2 should be evicted");
-        assert!(cache.get(&k3).is_some(), "newly inserted k3 should be present");
+    #[test]
+    fn shard_eviction_respects_strict_byte_cap() {
+        let cache = InflateCache::new(16 * 1024);
+        // Force multiple admitted keys into the exact same shard as `k0`.
+        let k0 = key(1, 0, 600);
+        let shard = k0.shard_index();
+        let mut same = vec![k0];
+        for off in 1..400u64 {
+            let k = key(1, off * 1024, 600);
+            if k.shard_index() == shard {
+                same.push(k);
+                if same.len() == 4 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(same.len(), 4);
+        for &k in &same {
+            cache.put(k, &[0x22; 600]);
+            cache.put(k, &[0x22; 600]);
+        }
+        let [_, _, inserts, evictions, live, _, _] = cache.stats();
+        assert_eq!(inserts, 4);
+        assert!(evictions >= 3);
+        assert!(live <= 1024);
     }
 }

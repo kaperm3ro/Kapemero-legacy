@@ -252,6 +252,7 @@ fn apply_preset(preset: Preset) {
                 ("VICTORY_BUF_BARRIER_TARGETED", "1"),
                 ("VICTORY_CLAMP_FITS", "1"),
                 ("VICTORY_HANG_GUARD", "0"),
+                ("VICTORY_RESIDENCY", "1"),
                 ("VICTORY_RESIDENCY_PRIORITY", "1"),
                 ("VICTORY_INDIRECT_SINGLE_FAST", "1"),
                 ("VICTORY_DSTORAGE_INFLATE_CACHE_MB", "32"),

@@ -2,6 +2,13 @@
 
 All notable changes to **Kapemero-Legacy** are documented here.
 
+## [Unreleased] — Post-v0.2.0 Log-Driven Fixes (A0–A3 Telemetry Audit)
+- **Enabled `VICTORY_RESIDENCY=1` by default (`apps/victory/src/main.rs`, `apps/kapemero-launcher/src/env.rs`, `play-kapemero-legacy.ps1`, `scripts/run_ab_matrix.ps1`):** A0–A3 `RAM/VRAM census` logs proved `residency::on()` was inactive, leaving `send::SPARE` at `512–621 MB` and `VICTORY_STAGING_LIMITS=1` dormant (`stage_lim_trim=0MB`) even when free physical RAM fell below `1 GB`. Enabling `VICTORY_RESIDENCY=1` activates the `<= 32 GB` caps (`send::kept = 128 MiB`, spare chunks `16`, prefetch `128 MiB`, fill-ahead `32 MiB`), `VICTORY_STAGING_LIMITS`, and dynamic WDDM SHARED pressure trims.
+- **Eliminated ~5,500/run hot-path `WARN` spam & `String` allocations (`crates/victory-gpu/src/port_descriptors.rs`):** Fixed fallback miss warning rate-limiting to check cumulative `MISSED_ALL` instead of the per-second reset counter `CHECKED[1]` (which generated `4,361–5,489` synchronous stderr flushes per 7-minute run, ~16% of log volume) and keyed `WRITERS` by raw `u64` RIP instead of allocating `String` per miss.
+- **Scan-resistant DirectStorage `zlib` LRU cache (`crates/victory-hle/src/modules/dstorage_cache.rs`):** A1/A3 logs showed `122,984` misses / `121,793` evictions (`7.7%` hit rate) due to large one-shot streaming chunks (already served at `99.8%` hit rate by `kapemero-hdd`'s SSD Stream Cache). Added a `128 KiB` max-entry cap plus a 256-slot per-shard 2-hit ghost filter so one-shot scans never allocate `Arc<[u8]>` or evict repeated chunks.
+- **Hardened opt-in `VICTORY_ADAPTIVE_MIPS` (`crates/victory-gpu/src/resource.rs`):** Separated pure `drop_levels()` from creation-time `creation_drop_levels()` latched once into `HostTexture::base` to eliminate any mid-lifecycle mismatch window, keeping `VICTORY_ADAPTIVE_MIPS=0` default OFF after `A2` crashed (`0xC0000005` under `avail_phys=974 MB` / `shared=6,805 MB`).
+- **Fixed A/B harness reporting (`scripts/run_ab_matrix.ps1`):** Forced `InvariantCulture` decimal formatting for CSV export, added `cold_only` reporting fallback, and measured `mem_slope_mb_min` strictly after 3D entry.
+
 ## [v0.2.0] - 2026-12-20 — Vice City Big Update
 
 Major stability, performance, and UX milestone bringing the native Vice City Direct2D Bento Grid launcher, RX 580 Same-Card Frame Generation, Mesh-as-Vertex-Shader, `mimalloc`, Polaris Wave64 indirect clamp specialization, WDDM residency governance, and sharded DirectStorage `zlib` LRU caching.

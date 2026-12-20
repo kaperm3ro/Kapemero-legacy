@@ -341,22 +341,38 @@ pub(crate) fn missed(index: u32, handle: u64, view: bool, tabled: bool) {
         CHECKED[3].fetch_add(1, Relaxed);
         return;
     }
-    let n = CHECKED[1].fetch_add(1, Relaxed);
-    MISSED_ALL.fetch_add(1, Relaxed);
+    CHECKED[1].fetch_add(1, Relaxed);
+    let total = MISSED_ALL.fetch_add(1, Relaxed);
     let rip = a.writers.get(((handle - a.start) >> 16) as usize).map_or(0, |w| w.load(Relaxed));
-    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
-    let writer = if rip >= base && rip < base + size { format!("title+{:#x}", rip - base) } else if rip != 0 { format!("{rip:#x} (not the title's)") } else { "not known (no fault on its block)".into() };
     {
         let mut by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        *by.entry(writer.clone()).or_default() += 1;
+        *by.entry(rip).or_default() += 1;
     }
-    if n < 20 || n.is_power_of_two() {
+    // Rate-limit on cumulative misses (not the per-second CHECKED[1] counter, which resets
+    // every second and otherwise emitted ~5,000+ synchronous WARN flushes per session).
+    if should_log_miss(total) {
+        let writer = format_writer(rip, IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
         tracing::warn!(
+            total_missed = total + 1,
             slot = index,
             handle = format_args!("{handle:#x}"),
             %writer,
             "renderer port 2: a view record in the title's heap that no store told of (found by the fallback; made now)"
         );
+    }
+}
+
+fn should_log_miss(total_before: u64) -> bool {
+    total_before < 16 || total_before.is_power_of_two()
+}
+
+fn format_writer(rip: usize, base: usize, size: usize) -> String {
+    if rip >= base && rip < base.saturating_add(size) {
+        format!("title+{:#x}", rip - base)
+    } else if rip != 0 {
+        format!("{rip:#x} (not the title's)")
+    } else {
+        "not known (no fault on its block)".into()
     }
 }
 
@@ -449,8 +465,8 @@ static TAKEN: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 pub(crate) static CHECKED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 /// Since the start: view records the fallback found that no mark told of.
 static MISSED_ALL: AtomicU64 = AtomicU64::new(0);
-/// Since the start: the missed records by the place that last faulted on their block.
-static WRITERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+/// Since the start: the missed records by the raw RIP that last faulted on their block.
+static WRITERS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 /// Since the start: slots taken, of them marked by our calls; pages checked.
 static ALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
@@ -470,11 +486,16 @@ pub(crate) fn line(frames: f64) {
         tracing::info!("renderer port 2 (VICTORY_PORT_DESCRIPTORS=1): not working, no store of the title's was patched");
         return;
     }
+    let (base, size) = (IMAGE[0].load(Relaxed), IMAGE[1].load(Relaxed));
     let writers = {
         let by = WRITERS.lock().unwrap_or_else(|e| e.into_inner());
-        let mut v: Vec<(&String, &u64)> = by.iter().collect();
-        v.sort_by(|a, b| b.1.cmp(a.1));
-        v.iter().take(6).map(|(w, n)| format!("{w} {n}")).collect::<Vec<_>>().join(", ")
+        let mut v: Vec<(usize, u64)> = by.iter().map(|(&rip, &n)| (rip, n)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1));
+        v.iter()
+            .take(6)
+            .map(|&(rip, n)| format!("{} {n}", format_writer(rip, base, size)))
+            .collect::<Vec<_>>()
+            .join(", ")
     };
     tracing::info!(
         "renderer port 2 (VICTORY_PORT_DESCRIPTORS=1) per frame: {:.0} slots told (of them {:.0} marked by our calls, the rest by the title's {} patched stores) in {:.1} takings, {:.3} ms taking; \
@@ -545,5 +566,16 @@ mod tests {
         mark(start + 5 * 32);
         assert!(take(start).is_none());
         assert_eq!(MARKS.len.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn fallback_miss_logging_is_cumulatively_rate_limited() {
+        let logged: u64 = (0..10_000u64).filter(|&i| should_log_miss(i)).count() as u64;
+        assert!(logged <= 26, "expected <= 26 cumulative logs over 10k misses, got {logged}");
+        assert!(should_log_miss(0) && should_log_miss(15) && should_log_miss(16) && should_log_miss(1024));
+        assert!(!should_log_miss(17) && !should_log_miss(1000));
+        assert_eq!(format_writer(0x1000_0120, 0x1000_0000, 0x1000), "title+0x120");
+        assert_eq!(format_writer(0x2000_0000, 0x1000_0000, 0x1000), "0x20000000 (not the title's)");
+        assert_eq!(format_writer(0, 0x1000_0000, 0x1000), "not known (no fault on its block)");
     }
 }

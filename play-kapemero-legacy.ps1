@@ -94,6 +94,7 @@ $envMap = [ordered]@{
     VICTORY_MESH_VS                   = '1'
     VICTORY_PRELUDE_BATCH             = '1'
     VICTORY_INDIRECT_SINGLE_FAST      = '1'
+    VICTORY_RESIDENCY                 = '1'
     VICTORY_RESIDENCY_PRIORITY        = '1'
     VICTORY_DSTORAGE_INFLATE_CACHE_MB = '32'
     VICTORY_DSTORAGE_LIBDEFLATE       = '1'

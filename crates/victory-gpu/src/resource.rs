@@ -1476,6 +1476,9 @@ fn adaptive_mips_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_MIPS").is_some_and(|v| v == "1"))
 }
 
+/// Pure configured mip-drop count (`VICTORY_TEXTURE_DROP_MIPS=N`, deterministic for `desc`).
+/// Kept invariant across a resource's lifetime so pre-creation queries and `want_level`
+/// never disagree mid-flight.
 #[cfg(windows)]
 pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
@@ -1486,12 +1489,30 @@ pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
             .unwrap_or(0)
             .min(4)
     });
-    let effective = if adaptive_mips_on() && crate::residency::vram_critical() {
-        base.max(base.saturating_add(1).min(2))
-    } else {
-        base
-    };
-    drop_levels_with(desc, effective)
+    drop_levels_with(desc, base)
+}
+
+/// Creation-time mip-drop count latched once into `HostTexture::base`: honors opt-in
+/// `VICTORY_ADAPTIVE_MIPS=1` under critical local VRAM pressure without risking a
+/// mid-lifecycle mismatch on already-created textures.
+#[cfg(windows)]
+fn creation_drop_levels(desc: &ResourceDesc) -> u32 {
+    let base = drop_levels(desc);
+    if !adaptive_mips_on() || !crate::residency::vram_critical() {
+        return base;
+    }
+    let bumped = drop_levels_with(desc, base.saturating_add(1).min(2));
+    if bumped > base {
+        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                base,
+                bumped,
+                "adaptive mip drop engaged under critical local VRAM pressure (VICTORY_ADAPTIVE_MIPS=1)"
+            );
+        }
+    }
+    bumped
 }
 
 #[cfg(any(windows, test))]
@@ -1996,7 +2017,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         const TEXTURE_2D: u32 = 3;
         let mut tiled = None;
         let mut texture = None;
-        let drop_n = drop_levels(&r.desc);
+        let drop_n = creation_drop_levels(&r.desc);
         let shape_fits = fills(&r.desc)
             && r.desc.dimension == TEXTURE_2D
             && r.desc.depth_or_array_size == 1
