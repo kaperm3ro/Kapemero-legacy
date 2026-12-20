@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build and publish (e.g. v0.2.0-vice-city)'
+        required: true
+        default: 'v0.2.0-vice-city'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-C target-cpu=sandybridge"
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $tag = "${{ inputs.tag }}"
+          } else {
+            $tag = "${{ github.ref_name }}"
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run targeted test suite
+        shell: pwsh
+        run: |
+          cargo test -p kapemero-launcher
+          cargo test --release -p kapemero-isa --lib
+          cargo test --release -p kapemero-hdd
+          cargo test -p victory-hle --lib dstorage
+
+      - name: Build Sandy Bridge release binaries
+        shell: pwsh
+        run: |
+          cargo build --release -p victory -p kapemero-launcher
+
+      - name: Stage release artifacts and verify binaries
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $stage = "release_stage"
+          $dist = "release_dist"
+          New-Item -ItemType Directory -Force -Path $stage, $dist | Out-Null
+
+          Copy-Item "target/release/kapemero-launcher.exe" "$stage/KapemeroLauncher.exe" -Force
+          Copy-Item "target/release/victory.exe" "$stage/victory.exe" -Force
+          Copy-Item "README.md", "CHANGELOG.md", "LICENSE", "bindings.ini", "victory.example.toml" $stage -Force
+
+          # Verify built executables before packaging.
+          $p1 = Start-Process -FilePath "$stage/KapemeroLauncher.exe" -ArgumentList "--self-test" -Wait -PassThru
+          if ($p1.ExitCode -ne 0) { throw "KapemeroLauncher --self-test failed with $($p1.ExitCode)" }
+          & "$stage/victory.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "victory.exe --version failed with $LASTEXITCODE" }
+
+          # Standalone launcher + full portable bundle ZIP (zero game files, zero Microsoft DLLs).
+          Copy-Item "$stage/KapemeroLauncher.exe" "$dist/KapemeroLauncher.exe" -Force
+          $zipName = "Kapemero-Legacy-$tag-win64-sandybridge-polaris.zip"
+          Compress-Archive -Path "$stage/*" -DestinationPath "$dist/$zipName" -CompressionLevel Optimal -Force
+
+          $hashes = @(
+            (Get-FileHash "$dist/$zipName" -Algorithm SHA256),
+            (Get-FileHash "$dist/KapemeroLauncher.exe" -Algorithm SHA256),
+            (Get-FileHash "$stage/victory.exe" -Algorithm SHA256)
+          ) | ForEach-Object {
+            "$($_.Hash.ToLowerInvariant())  $(Split-Path -Leaf $_.Path)"
+          }
+          $hashes | Set-Content -Path "$dist/SHA256SUMS.txt" -Encoding ascii
+          Get-Content "$dist/SHA256SUMS.txt"
+
+      - name: Publish or update GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "release_dist/Kapemero-Legacy-$tag-win64-sandybridge-polaris.zip"
+          $exePath = "release_dist/KapemeroLauncher.exe"
+          $sumPath = "release_dist/SHA256SUMS.txt"
+          $notesFile = "docs/releases/$tag.md"
+          $title = "Kapemero-Legacy $tag — Vice City Big Update"
+
+          $exists = $true
+          gh release view $tag 2>$null | Out-Null
+          if ($LASTEXITCODE -ne 0) { $exists = $false }
+
+          if ($exists) {
+            if (Test-Path $notesFile) {
+              gh release edit $tag --title $title --notes-file $notesFile
+            }
+            gh release upload $tag $zipPath $exePath $sumPath --clobber
+          } else {
+            if (Test-Path $notesFile) {
+              gh release create $tag $zipPath $exePath $sumPath --title $title --notes-file $notesFile
+            } else {
+              gh release create $tag $zipPath $exePath $sumPath --title $title --generate-notes
+            }
+          }

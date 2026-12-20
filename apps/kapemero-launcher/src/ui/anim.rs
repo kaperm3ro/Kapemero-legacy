@@ -12,14 +12,12 @@ struct Slot {
 pub struct Anim {
     slots: HashMap<u32, Slot>,
     last: Instant,
-    started: Instant,
     moving: bool,
 }
 
 impl Default for Anim {
     fn default() -> Self {
-        let now = Instant::now();
-        Self { slots: HashMap::new(), last: now, started: now, moving: false }
+        Self { slots: HashMap::new(), last: Instant::now(), moving: false }
     }
 }
 
@@ -61,16 +59,6 @@ impl Anim {
     pub fn take_moving(&mut self) -> bool {
         std::mem::take(&mut self.moving)
     }
-
-    /// Seconds since start, for the slow glow pulse.
-    pub fn time(&self) -> f32 {
-        self.started.elapsed().as_secs_f32()
-    }
-}
-
-/// 0..1 triangle-smoothed pulse with the given period.
-pub fn pulse(t: f32, period: f32) -> f32 {
-    0.5 + 0.5 * (t * std::f32::consts::TAU / period).sin()
 }
 
 /// FNV-1a id for a widget label.
@@ -102,11 +90,7 @@ mod tests {
     }
 
     #[test]
-    fn ids_differ_and_pulse_is_bounded() {
+    fn ids_differ() {
         assert_ne!(id("a"), id("b"));
-        for i in 0..100 {
-            let p = pulse(i as f32 * 0.1, 2.4);
-            assert!((0.0..=1.0).contains(&p));
-        }
     }
 }

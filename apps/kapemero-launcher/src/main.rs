@@ -55,8 +55,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MSG, MessageBoxW, PostMessageW,
     PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
     SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
-    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_MINIMIZEBOX,
     WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
@@ -76,8 +76,6 @@ const WM_HEALTH_READY: u32 = 0x8003;
 const WM_REPORT_READY: u32 = 0x8004;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const VK_BACK: usize = 0x08;
-const VK_ESCAPE: usize = 0x1B;
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static HEALTH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
@@ -230,7 +228,7 @@ fn apply_rounded_corners(hwnd: HWND, dpi: f32) {
         );
         let w = px_from_dip(WIN_W, dpi);
         let h = px_from_dip(WIN_H, dpi);
-        let r = px_from_dip(18.0, dpi) * 2;
+        let r = px_from_dip(12.0, dpi) * 2;
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
         if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
             let _ = DeleteObject(rgn.into());
@@ -283,12 +281,10 @@ impl App {
         let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
         let want = if self.ui.game_running || self.hidden_to_tray || self.minimized || iconic {
             0 // Strictly 0% CPU timer wakeups while game runs, hidden, or minimized
-        } else if moving {
-            16
-        } else if self.ui.tab == Tab::Play && self.active {
-            33 // ~30 fps glow pulse on hero CTA only while window is foreground/active
+        } else if moving && self.active {
+            16 // 60 fps only while an active hover/tab transition is settling
         } else {
-            0 // 0% CPU when unfocused or idle on Gráficos / Hardware / Logs
+            0 // Strictly 0% CPU whenever idle
         };
         if want != self.timer_ms {
             // SAFETY: manages timer on our own HWND.
@@ -527,6 +523,12 @@ impl App {
                     self.ui.set_status(e, true);
                 }
             }
+            Action::OpenConfigDir => {
+                let p = config::data_dir();
+                if let Err(e) = open_shell(&p) {
+                    self.ui.set_status(e, true);
+                }
+            }
             Action::RescanCaches => {
                 self.health.scanned = false;
                 self.ui.set_status("Verificando hardware, caches SSD e shaders...", false);
@@ -743,11 +745,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     app.inp.down = true;
                     app.inp.pressed = true;
                     // Drag borderless window only on empty top-bar space.
-                    if pages::TITLE_DRAG_ZONE.contains(mx, my)
-                        && !pages::SEARCH_RECT.contains(mx, my)
-                        && !(636.0..910.0).contains(&mx)
-                        && mx < 1168.0
-                    {
+                    if pages::TITLE_DRAG_ZONE.contains(mx, my) {
                         drag = true;
                         app.inp.pressed = false;
                         app.inp.down = false;
@@ -814,42 +812,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     app.invalidate();
                 }
             });
-            return LRESULT(0);
-        }
-        WM_KEYDOWN => {
-            APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut()
-                    && app.ui.search_focused
-                {
-                    if wp.0 == VK_BACK {
-                        app.ui.search.pop();
-                        app.invalidate();
-                    } else if wp.0 == VK_ESCAPE {
-                        app.ui.search.clear();
-                        app.ui.search_focused = false;
-                        app.invalidate();
-                    }
-                }
-            });
-            return LRESULT(0);
-        }
-        WM_CHAR => {
-            if let Some(ch) = char::from_u32(wp.0 as u32)
-                && !ch.is_control()
-            {
-                APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut()
-                        && app.ui.search_focused
-                        && app.ui.search.len() < 48
-                    {
-                        app.ui.search.push(ch);
-                        if app.ui.tab != Tab::Graphics {
-                            app.ui.switch_tab(Tab::Graphics, &mut app.anim);
-                        }
-                        app.invalidate();
-                    }
-                });
-            }
             return LRESULT(0);
         }
         WM_DPICHANGED => {
@@ -1062,12 +1024,13 @@ fn render_snapshots(out_dir: &Path) -> Result<(), String> {
         ui_state.report_text = text;
     }
 
-    let views: [(&str, Tab, GraphicsMode); 5] = [
+    let views: [(&str, Tab, GraphicsMode); 6] = [
         ("0_jogar.png", Tab::Play, GraphicsMode::Quick),
-        ("1_graficos_rapido.png", Tab::Graphics, GraphicsMode::Quick),
+        ("1_graficos_basico.png", Tab::Graphics, GraphicsMode::Quick),
         ("2_graficos_avancado.png", Tab::Graphics, GraphicsMode::Advanced),
-        ("3_hardware.png", Tab::Hardware, GraphicsMode::Quick),
+        ("3_sistema.png", Tab::Hardware, GraphicsMode::Quick),
         ("4_logs.png", Tab::Logs, GraphicsMode::Quick),
+        ("5_ajuda.png", Tab::Help, GraphicsMode::Quick),
     ];
 
     for (name, tab, mode) in views {

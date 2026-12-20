@@ -45,24 +45,6 @@ impl Profile {
         }
     }
 
-    pub fn short(self) -> &'static str {
-        match self {
-            Profile::Intacta => "Intacta",
-            Profile::Equilibrado => "Equilibrado",
-            Profile::Leve => "Leve",
-            Profile::MaxFps => "Máx FPS",
-        }
-    }
-
-    pub fn blurb(self) -> &'static str {
-        match self {
-            Profile::Intacta => "100% dos passes originais. Melhor imagem, mais GPU ms.",
-            Profile::Equilibrado => "Pula sombras de cabos e cascatas muito distantes. Visual praticamente igual.",
-            Profile::Leve => "Equilibrado + sem névoa volumétrica pesada. Menos GPU ms em cidade.",
-            Profile::MaxFps => "Escala 0,58, aniso 2x e todos os cortes seguros. Menos VRAM e GPU ms.",
-        }
-    }
-
     /// Rough, measured-in-spirit deltas shown on the profile cards: (GPU ms, VRAM MB).
     pub fn delta(self) -> (&'static str, &'static str) {
         match self {

@@ -1,23 +1,36 @@
-//! Vice City palette tokens (hierarchy fixed by the design plan).
+//! Restrained Vice City dark palette — neutral charcoal surfaces with a single warm coral accent.
 
-pub const BG0: u32 = 0x090512;
-pub const BG1: u32 = 0x11071F;
+pub const BG0: u32 = 0x0C0A12;
+pub const BG1: u32 = 0x100D18;
+pub const RAIL: u32 = 0x09070E;
+pub const SURFACE: u32 = 0x15121E;
+pub const SURFACE_2: u32 = 0x1D1929;
+pub const BORDER: u32 = 0xFFFFFF;
+
 pub const VIOLET: u32 = 0x3B146B;
-pub const PURPLE: u32 = 0x7B208F;
 pub const MAGENTA: u32 = 0xC9349B;
-pub const CORAL_PINK: u32 = 0xF36A78;
-pub const CORAL: u32 = 0xF87572;
+pub const CORAL_PINK: u32 = 0xE85D75;
 pub const ORANGE: u32 = 0xFF9B55;
 pub const YELLOW: u32 = 0xFFB456;
-pub const TEXT: u32 = 0xF4EAFB;
-pub const MUTED: u32 = 0xB9A6D0;
-pub const OK: u32 = 0x5EE6A8;
-pub const WARN: u32 = 0xFFB456;
-pub const ERR: u32 = 0xF36A78;
-/// Darker card base so the translucent violet keeps text contrast above 7:1.
-pub const CARD_BASE: u32 = 0x1A0B33;
 
-pub const GRADIENT: [(f32, u32); 4] = [(0.0, VIOLET), (0.45, MAGENTA), (0.75, CORAL_PINK), (1.0, YELLOW)];
+pub const TEXT: u32 = 0xF3EFF8;
+pub const MUTED: u32 = 0x9E96AE;
+pub const SUBTLE: u32 = 0x6F6880;
+pub const OK: u32 = 0x52D196;
+pub const WARN: u32 = 0xF2B154;
+pub const ERR: u32 = 0xE85D75;
+
+/// Primary card surface kept dark so text contrast stays well above 7:1.
+#[cfg(test)]
+pub const CARD_BASE: u32 = SURFACE;
+
+/// Signature Vice City warm gradient — reserved strictly for the primary PLAY button & brand mark.
+pub const GRADIENT: [(f32, u32); 4] = [
+    (0.0, 0xB8328E),
+    (0.42, 0xE45578),
+    (0.78, 0xF67E66),
+    (1.0, 0xFFB057),
+];
 
 /// Linear blend of two 0xRRGGBB colours.
 pub fn mix(a: u32, b: u32, t: f32) -> u32 {
@@ -50,9 +63,9 @@ mod tests {
     #[test]
     fn text_is_readable_on_cards() {
         assert!(contrast(TEXT, CARD_BASE) >= 7.0);
-        assert!(contrast(TEXT, mix(CARD_BASE, VIOLET, 0.55)) >= 7.0);
+        assert!(contrast(TEXT, SURFACE_2) >= 7.0);
         assert!(contrast(MUTED, CARD_BASE) >= 4.5);
-        assert!(contrast(TEXT, MAGENTA) >= 3.0, "large bold text on the active pill");
+        assert!(contrast(TEXT, MAGENTA) >= 3.0, "large bold text on the primary CTA");
     }
 
     #[test]

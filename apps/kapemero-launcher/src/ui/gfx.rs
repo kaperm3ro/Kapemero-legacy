@@ -179,7 +179,6 @@ pub struct Res {
     pub rt: ID2D1RenderTarget,
     pub hwnd_rt: Option<ID2D1HwndRenderTarget>,
     dw: IDWriteFactory,
-    pub factory: ID2D1Factory,
     brush: ID2D1SolidColorBrush,
     _grad_stops: ID2D1GradientStopCollection,
     grad: ID2D1LinearGradientBrush,
@@ -215,7 +214,6 @@ impl Res {
                 rt,
                 hwnd_rt,
                 dw: gfx.dw.clone(),
-                factory: gfx.factory.clone(),
                 brush,
                 _grad_stops: grad_stops,
                 grad,
@@ -298,17 +296,11 @@ impl Res {
         &self.grad
     }
 
-    /// Signature gradient fill (CTA, active borders and slider fills only).
+    /// Signature gradient fill (primary CTA & brand accent only).
     pub fn fill_rr_grad(&self, r: Rect, rad: f32, opacity: f32) {
         let b = self.grad_for(r, opacity);
         // SAFETY: valid brush on this target.
         unsafe { self.rt.FillRoundedRectangle(&r.rounded(rad), b) };
-    }
-
-    pub fn stroke_rr_grad(&self, r: Rect, rad: f32, width: f32, opacity: f32) {
-        let b = self.grad_for(r, opacity);
-        // SAFETY: valid brush on this target.
-        unsafe { self.rt.DrawRoundedRectangle(&r.rounded(rad), b, width, None) };
     }
 
     pub fn fill_ellipse(&self, cx: f32, cy: f32, rx: f32, ry: f32, c: Color) {
@@ -478,67 +470,6 @@ impl Res {
             draw(&sub);
             sub.rt.EndDraw(None, None).ok()?;
             t.GetBitmap().ok()
-        }
-    }
-
-    pub fn fill_poly(&self, pts: &[(f32, f32)], c: Color) {
-        if pts.len() < 3 {
-            return;
-        }
-        // SAFETY: path geometry built and filled on this target.
-        unsafe {
-            let Ok(geom) = self.factory.CreatePathGeometry() else { return };
-            let Ok(sink) = geom.Open() else { return };
-            sink.SetFillMode(D2D1_FILL_MODE_WINDING);
-            sink.BeginFigure(vec2(pts[0].0, pts[0].1), D2D1_FIGURE_BEGIN_FILLED);
-            for &(x, y) in &pts[1..] {
-                sink.AddLine(vec2(x, y));
-            }
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            if sink.Close().is_ok() {
-                let b = self.solid(c);
-                self.rt.FillGeometry(&geom, b, None::<&ID2D1Brush>);
-            }
-        }
-    }
-
-    pub fn stroke_curve(&self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), width: f32, c: Color) {
-        // SAFETY: path geometry built and stroked on this target.
-        unsafe {
-            let Ok(geom) = self.factory.CreatePathGeometry() else { return };
-            let Ok(sink) = geom.Open() else { return };
-            sink.BeginFigure(vec2(p0.0, p0.1), D2D1_FIGURE_BEGIN_HOLLOW);
-            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                point1: vec2(p1.0, p1.1),
-                point2: vec2(p2.0, p2.1),
-            });
-            sink.EndFigure(D2D1_FIGURE_END_OPEN);
-            if sink.Close().is_ok() {
-                let b = self.solid(c);
-                self.rt.DrawGeometry(&geom, b, width, None);
-            }
-        }
-    }
-
-    pub fn fill_bezier_leaf(&self, start: (f32, f32), c1: (f32, f32), tip: (f32, f32), c2: (f32, f32), c: Color) {
-        // SAFETY: path geometry leaf built and filled on this target.
-        unsafe {
-            let Ok(geom) = self.factory.CreatePathGeometry() else { return };
-            let Ok(sink) = geom.Open() else { return };
-            sink.BeginFigure(vec2(start.0, start.1), D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                point1: vec2(c1.0, c1.1),
-                point2: vec2(tip.0, tip.1),
-            });
-            sink.AddQuadraticBezier(&D2D1_QUADRATIC_BEZIER_SEGMENT {
-                point1: vec2(c2.0, c2.1),
-                point2: vec2(start.0, start.1),
-            });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            if sink.Close().is_ok() {
-                let b = self.solid(c);
-                self.rt.FillGeometry(&geom, b, None::<&ID2D1Brush>);
-            }
         }
     }
 
