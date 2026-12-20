@@ -223,7 +223,7 @@ fn apply_preset(preset: Preset) {
                 ("VICTORY_NONLASTING_WAIT_MS", "24"),
                 ("VICTORY_SCREEN_WAIT_MS", "500"),
                 ("VICTORY_PIPELINE_WORKERS", "4"),
-                ("VICTORY_PIPELINE_LOWEST", "0"),
+                ("VICTORY_PIPELINE_LOWEST", "1"),
                 ("VICTORY_PIPELINE_BOOK", "1"),
                 ("VICTORY_STREAM_LOW", "0"),
                 ("VICTORY_AMBIENT", "0.75"),
@@ -252,7 +252,23 @@ fn apply_preset(preset: Preset) {
                 ("VICTORY_BUF_BARRIER_TARGETED", "1"),
                 ("VICTORY_CLAMP_FITS", "1"),
                 ("VICTORY_HANG_GUARD", "0"),
-                ("VICTORY_RESIDENCY_PRIORITY", "0"),
+                ("VICTORY_RESIDENCY_PRIORITY", "1"),
+                ("VICTORY_INDIRECT_SINGLE_FAST", "1"),
+                ("VICTORY_DSTORAGE_INFLATE_CACHE_MB", "32"),
+                ("VICTORY_DSTORAGE_LIBDEFLATE", "1"),
+                ("VICTORY_AUDIO_MMCSS", "1"),
+                ("VICTORY_ROOT_SIGNATURE_CACHE", "1"),
+                ("VICTORY_OPT_VIEW_MIRROR", "1"),
+                ("VICTORY_OPT_LIST_REUSE", "1"),
+                ("VICTORY_OPT_RELEASE_HELD", "1"),
+                ("VICTORY_PRELUDE_BATCH", "1"),
+                ("VICTORY_LISTS_PER_ALLOCATOR", "16"),
+                ("VICTORY_SEGMENT_TIGHT", "85"),
+                ("VICTORY_CARD_COMPARE_EVERY", "30"),
+                ("VICTORY_CARD_COMPARE_HOT_SPAN", "90"),
+                ("VICTORY_CARD_COMPARE_EVERY_AHEAD", "1"),
+                ("VICTORY_KEEP_GPU_WRITTEN", "1"),
+                ("VICTORY_PLACED_COPIED", "1"),
                 ("VICTORY_WINDOW_CAP_MB", "384"),
                 ("VICTORY_WINDOW_IDLE_MS", "3000"),
                 ("VICTORY_WINDOW_REUSE", "1"),
@@ -323,12 +339,18 @@ fn apply_preset(preset: Preset) {
                     }
                 }
             }
-            if std::env::var_os("VICTORY_BCPACK_CACHE_DIR").is_none()
-                && std::path::Path::new(r"C:\GTA6_SSD_Cache\stream_cache").is_dir()
-            {
-                #[allow(unused_unsafe)]
-                unsafe {
-                    std::env::set_var("VICTORY_BCPACK_CACHE_DIR", r"C:\GTA6_SSD_Cache\stream_cache");
+            if std::env::var_os("VICTORY_BCPACK_CACHE_DIR").is_none() {
+                let ssd_dir = if std::path::Path::new(r"C:\GTA6_SSD_Cache\stream_cache").is_dir() {
+                    Some(PathBuf::from(r"C:\GTA6_SSD_Cache\stream_cache"))
+                } else {
+                    std::env::var_os("LOCALAPPDATA")
+                        .map(|base| PathBuf::from(base).join("victory-rx580").join("stream_cache"))
+                };
+                if let Some(dir) = ssd_dir {
+                    #[allow(unused_unsafe)]
+                    unsafe {
+                        std::env::set_var("VICTORY_BCPACK_CACHE_DIR", dir);
+                    }
                 }
             }
         }

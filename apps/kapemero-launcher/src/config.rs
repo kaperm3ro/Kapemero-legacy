@@ -84,10 +84,10 @@ pub struct LauncherConfig {
 impl Default for LauncherConfig {
     fn default() -> Self {
         Self {
-            game_exe: r"E:\Grand Theft Auto VI\game\game_scarlett_master.exe".to_owned(),
+            game_exe: detect_default_game_exe(),
             victory_exe: detect_default_victory_exe(),
-            stream_cache_dir: r"C:\GTA6_SSD_Cache\stream_cache".to_owned(),
-            log_dir: r"C:\GTA6_Work\logs".to_owned(),
+            stream_cache_dir: detect_default_stream_cache_dir(),
+            log_dir: detect_default_log_dir(),
             resolution_idx: 0,
             render_scale: 0.67,
             sharpen: 0.45,
@@ -109,24 +109,78 @@ impl Default for LauncherConfig {
     }
 }
 
-fn detect_default_victory_exe() -> String {
-    if let Ok(curr) = std::env::current_exe()
-        && let Some(dir) = curr.parent()
-    {
+fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok()?.parent().map(PathBuf::from)
+}
+
+fn resolve_default_victory_exe(exe_parent: Option<&std::path::Path>, dev_candidates: &[&str]) -> String {
+    if let Some(dir) = exe_parent {
         let sibling = dir.join("victory.exe");
         if sibling.is_file() {
             return sibling.to_string_lossy().into_owned();
         }
     }
-    for c in [
-        r"C:\dev\Kapemero-legacy\target\release\victory.exe",
-        r"C:\dev\Kapemero-legacy-wt-opt-view-mirror\target\release\victory.exe",
-    ] {
+    for c in dev_candidates {
         if std::path::Path::new(c).is_file() {
-            return c.to_owned();
+            return (*c).to_owned();
         }
     }
-    r"C:\dev\Kapemero-legacy\target\release\victory.exe".to_owned()
+    exe_parent
+        .map(|d| d.join("victory.exe").to_string_lossy().into_owned())
+        .unwrap_or_else(|| "victory.exe".to_owned())
+}
+
+fn resolve_default_game_exe(candidates: &[&str]) -> String {
+    for c in candidates {
+        if std::path::Path::new(c).is_file() {
+            return (*c).to_owned();
+        }
+    }
+    String::new()
+}
+
+fn resolve_default_stream_cache_dir(legacy_dir: &std::path::Path, app_data: &std::path::Path) -> String {
+    if legacy_dir.is_dir() {
+        return legacy_dir.to_string_lossy().into_owned();
+    }
+    app_data.join("stream_cache").to_string_lossy().into_owned()
+}
+
+fn resolve_default_log_dir(legacy_dir: &std::path::Path, exe_parent: Option<&std::path::Path>, app_data: &std::path::Path) -> String {
+    if legacy_dir.is_dir() {
+        return legacy_dir.to_string_lossy().into_owned();
+    }
+    exe_parent
+        .map(|d| d.join("logs"))
+        .unwrap_or_else(|| app_data.join("logs"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn detect_default_victory_exe() -> String {
+    resolve_default_victory_exe(
+        exe_dir().as_deref(),
+        &[
+            r"C:\dev\Kapemero-legacy\target\release\victory.exe",
+            r"C:\dev\Kapemero-legacy-wt-opt-view-mirror\target\release\victory.exe",
+        ],
+    )
+}
+
+fn detect_default_game_exe() -> String {
+    resolve_default_game_exe(&[
+        r"E:\Grand Theft Auto VI\game\game_scarlett_master.exe",
+        r"D:\Grand Theft Auto VI\game\game_scarlett_master.exe",
+        r"C:\Grand Theft Auto VI\game\game_scarlett_master.exe",
+    ])
+}
+
+fn detect_default_stream_cache_dir() -> String {
+    resolve_default_stream_cache_dir(std::path::Path::new(r"C:\GTA6_SSD_Cache\stream_cache"), &data_dir())
+}
+
+fn detect_default_log_dir() -> String {
+    resolve_default_log_dir(std::path::Path::new(r"C:\GTA6_Work\logs"), exe_dir().as_deref(), &data_dir())
 }
 
 fn clampf(v: f32, (lo, hi): (f32, f32)) -> f32 {
@@ -399,5 +453,26 @@ mod tests {
         assert_eq!(warns, 2);
         c.mesh_vs = false;
         assert!(!c.risks().iter().any(|r| r.text.contains("Mesh-VS")));
+    }
+
+    #[test]
+    fn portable_defaults_fall_back_cleanly_on_clean_machine() {
+        let missing = std::path::Path::new(r"Z:\__kapemero_nonexistent__\path");
+        let exe_dir = std::path::Path::new(r"Z:\__kapemero_clean_install__");
+        let app_data = std::path::Path::new(r"Z:\__kapemero_appdata__");
+
+        assert_eq!(
+            resolve_default_victory_exe(Some(exe_dir), &[r"Z:\__kapemero_nonexistent__\victory.exe"]),
+            r"Z:\__kapemero_clean_install__\victory.exe"
+        );
+        assert_eq!(resolve_default_game_exe(&[r"Z:\__kapemero_nonexistent__\game.exe"]), "");
+        assert_eq!(
+            resolve_default_stream_cache_dir(missing, app_data),
+            r"Z:\__kapemero_appdata__\stream_cache"
+        );
+        assert_eq!(
+            resolve_default_log_dir(missing, Some(exe_dir), app_data),
+            r"Z:\__kapemero_clean_install__\logs"
+        );
     }
 }

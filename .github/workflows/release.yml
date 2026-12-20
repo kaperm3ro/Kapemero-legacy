@@ -64,7 +64,7 @@ jobs:
 
           Copy-Item "target/release/kapemero-launcher.exe" "$stage/KapemeroLauncher.exe" -Force
           Copy-Item "target/release/victory.exe" "$stage/victory.exe" -Force
-          Copy-Item "README.md", "CHANGELOG.md", "LICENSE", "bindings.ini", "victory.example.toml" $stage -Force
+          Copy-Item "play-kapemero-legacy.ps1", "README.md", "CHANGELOG.md", "LICENSE", "bindings.ini", "victory.example.toml" $stage -Force
 
           # Verify built executables before packaging.
           $p1 = Start-Process -FilePath "$stage/KapemeroLauncher.exe" -ArgumentList "--self-test" -Wait -PassThru

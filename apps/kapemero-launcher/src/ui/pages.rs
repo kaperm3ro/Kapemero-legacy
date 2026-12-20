@@ -680,7 +680,9 @@ fn draw_hardware_page(
         let box_r = Rect::new(paths.x + 158.0, ry, paths.w - 294.0, 30.0);
         r.fill_rr(box_r, 7.0, col(theme::BG0, 0.90));
         r.stroke_rr(box_r, 7.0, 1.0, col(if ok { theme::BORDER } else { theme::ERR }, if ok { 0.09 } else { 0.65 }));
-        r.text_ellipsis(val, box_r.inset(6.0), Font::text(11.5, 400), col(theme::TEXT, 0.94), Align::Left);
+        let shown = if val.trim().is_empty() { "Não configurado — clique em Procurar..." } else { val.as_str() };
+        let txt_col = if val.trim().is_empty() { theme::SUBTLE } else { theme::TEXT };
+        r.text_ellipsis(shown, box_r.inset(6.0), Font::text(11.5, 400), col(txt_col, 0.94), Align::Left);
         if let Some(a) = act {
             if widgets::secondary_btn(r, anim, inp, key, Rect::new(paths.right() - 122.0, ry, 102.0, 30.0), "Procurar...") {
                 actions.push(a);
@@ -722,8 +724,8 @@ fn draw_logs_page(
     let cw = CONTENT_W * 0.25;
     let kpis = [
         ("FPS MÉDIO (3D)", if s.samples > 0 { format!("{:.2}", s.mean_fps) } else { "—".into() }, format!("Mediana {:.2} · n={}", s.median_fps, s.samples), theme::TEXT),
-        ("FRAMETIME", if s.samples > 0 { format!("{:.1} ms", s.mean_ms) } else { "—".into() }, format!("Mín {:.1} / Máx {:.1} FPS", s.min_fps, s.max_fps), theme::TEXT),
-        ("MESH-VS", s.vs_mesh.to_string(), "pipelines registrados".into(), theme::TEXT),
+        ("FRAMETIME", if s.samples > 0 { format!("{:.1} ms", s.mean_ms) } else { "—".into() }, if s.samples > 0 { format!("p95 {:.1} · p99 {:.1} ms", s.p95_ms, s.p99_ms) } else { "Sem amostras 3D".into() }, theme::TEXT),
+        ("MESH-VS", s.vs_mesh.to_string(), if s.peak_shared_mb > 0.0 { format!("DDR3 spill {:.0} MB", s.peak_shared_mb) } else { "pipelines registrados".into() }, theme::TEXT),
         ("ERROS", s.errors.to_string(), if s.errors == 0 { "Nenhum erro".into() } else { "Verificar log".into() }, if s.errors == 0 { theme::OK } else { theme::ERR }),
     ];
     for (i, (label, big, sub, accent)) in kpis.into_iter().enumerate() {
