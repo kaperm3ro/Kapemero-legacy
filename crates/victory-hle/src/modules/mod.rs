@@ -19,6 +19,8 @@ pub mod dsp;
 #[cfg(windows)]
 pub mod dstorage;
 #[cfg(windows)]
+pub(crate) mod dstorage_cache;
+#[cfg(windows)]
 pub mod fidelityfx;
 #[cfg(windows)]
 pub mod files;

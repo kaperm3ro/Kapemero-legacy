@@ -20,6 +20,11 @@ use std::path::PathBuf;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 
+// Global allocator (MIT, Microsoft mimalloc; Sandy Bridge safe, no malloc override).
+// Reduces multi-thread heap contention on 4C/8T and DDR3 fragmentation on 16 GB hosts.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[derive(Parser)]
 #[command(
     name = "victory",

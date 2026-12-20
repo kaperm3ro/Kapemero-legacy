@@ -26,6 +26,7 @@ const SMALL_VRAM_BUDGET: u64 = 8 * GIB;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
 static VRAM_PRESSURED: AtomicBool = AtomicBool::new(false);
 static VRAM_CRITICAL: AtomicBool = AtomicBool::new(false);
+static SMALL_VRAM_HOST: AtomicBool = AtomicBool::new(false);
 /// The card's share of the PC's memory (DXGI's non-local budget, which Windows
 /// caps at half the RAM) is nearly used up: [`SHARED`]'s levels.
 static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
@@ -264,6 +265,20 @@ pub(crate) fn is_small_vram(budget: u64) -> bool {
     (GIB..=SMALL_VRAM_BUDGET).contains(&budget)
 }
 
+/// True once DXGI has reported a dedicated VRAM budget `<= 8 GiB` (e.g. RX 580 8 GB).
+pub(crate) fn is_small_vram_host() -> bool {
+    SMALL_VRAM_HOST.load(Ordering::Relaxed)
+}
+
+pub(crate) fn shared_critical() -> bool {
+    SHARED_CRITICAL.load(Ordering::Relaxed)
+}
+
+/// Current OS physical and page-file commit headroom `(avail_phys, avail_commit)` in bytes.
+pub(crate) fn memory_headroom_bytes() -> (u64, u64) {
+    memory_status().map_or((0, 0), |s| (s.ullAvailPhys, s.ullAvailPageFile))
+}
+
 pub(crate) fn is_vram_critical(budget: u64, used: u64) -> bool {
     if budget == 0 {
         return false;
@@ -296,6 +311,9 @@ fn next_vram_pressure(was: bool, budget: u64, used: u64) -> bool {
 /// Adapted from DanShag/deVIant@ee980e4 (GPL-3.0-or-later).
 pub(crate) fn refresh_vram(video_memory: Option<[u64; 4]>) {
     let Some([budget, used, ..]) = video_memory else { return };
+    if budget > 0 {
+        SMALL_VRAM_HOST.store(is_small_vram(budget), Ordering::Relaxed);
+    }
     VRAM_CRITICAL.store(is_vram_critical(budget, used), Ordering::Relaxed);
     let was = VRAM_PRESSURED.load(Ordering::Relaxed);
     let next = next_vram_pressure(was, budget, used);

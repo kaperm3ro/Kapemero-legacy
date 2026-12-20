@@ -668,7 +668,8 @@ fn add_stage_bindings(
     visibility: D3D12_SHADER_VISIBILITY,
     aniso_point_mip_supported: bool,
     params: &mut Vec<D3D12_ROOT_PARAMETER1>,
-    ranges: &mut Vec<Box<D3D12_DESCRIPTOR_RANGE1>>,
+    ranges: &mut Vec<D3D12_DESCRIPTOR_RANGE1>,
+    range_links: &mut Vec<(usize, usize)>,
     samplers: &mut Vec<D3D12_STATIC_SAMPLER_DESC>,
 ) -> Option<Stage> {
     let t = &shader.translated()?.host;
@@ -709,7 +710,8 @@ fn add_stage_bindings(
                     || slot == victory_shader::emit::SLOT_MEMORY
             };
             if (uav || kind == D3D12_ROOT_PARAMETER_TYPE_SRV) && !ours && bounded_root_srvs() {
-                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                let range_idx = ranges.len();
+                ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: if uav {
                         D3D12_DESCRIPTOR_RANGE_TYPE_UAV
                     } else {
@@ -721,15 +723,16 @@ fn add_stage_bindings(
                     Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
                         | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
                     OffsetInDescriptorsFromTableStart: 0,
-                }));
-                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                out.push((slot, params.len() as u32));
+                });
+                let param_idx = params.len();
+                out.push((slot, param_idx as u32));
+                range_links.push((param_idx, range_idx));
                 params.push(D3D12_ROOT_PARAMETER1 {
                     ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                     Anonymous: D3D12_ROOT_PARAMETER1_0 {
                         DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
                             NumDescriptorRanges: 1,
-                            pDescriptorRanges: range,
+                            pDescriptorRanges: std::ptr::null(),
                         },
                     },
                     ShaderVisibility: visibility,
@@ -780,6 +783,18 @@ fn add_stage_bindings(
 /// (semantically identical for textures up to 4096+ px; preserves explicit
 /// low-LOD clamps such as `MaxLOD == 0.0`).
 /// Adapted from DanShag/deVIant@ee980e4 (GPL-3.0-or-later).
+/// Finalizes flat descriptor-range pointers after `ranges` stops growing
+/// (avoids per-range `Box` heap allocations; ported from LARP `#483`, GPL-3.0-or-later).
+fn bind_root_ranges(
+    params: &mut [D3D12_ROOT_PARAMETER1],
+    ranges: &[D3D12_DESCRIPTOR_RANGE1],
+    links: &[(usize, usize)],
+) {
+    for &(param_idx, range_idx) in links {
+        params[param_idx].Anonymous.DescriptorTable.pDescriptorRanges = &ranges[range_idx];
+    }
+}
+
 fn dedup_static_sampler_max_lod(samplers: &mut [D3D12_STATIC_SAMPLER_DESC]) {
     let key = |s: &D3D12_STATIC_SAMPLER_DESC| {
         (
@@ -891,7 +906,8 @@ impl HostPipeline {
                 blend
             );
             let mut cs_params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-            let mut cs_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+            let mut cs_ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+            let mut cs_links: Vec<(usize, usize)> = Vec::new();
             let mut cs_samplers = Vec::new();
             let cs_stage = add_stage_bindings(
                 ms,
@@ -899,6 +915,7 @@ impl HostPipeline {
                 aniso_point_mip_supported,
                 &mut cs_params,
                 &mut cs_ranges,
+                &mut cs_links,
                 &mut cs_samplers,
             )?;
             let cs_ctrl_param = cs_params.len() as u32;
@@ -940,6 +957,7 @@ impl HostPipeline {
             if crate::host::is_nvidia_adapter() {
                 dedup_static_sampler_max_lod(&mut cs_samplers);
             }
+            bind_root_ranges(&mut cs_params, &cs_ranges, &cs_links);
             let (cs_root, cs_root_blob) =
                 match root_signature(&host.device, &cs_params, &cs_samplers, true) {
                     Ok(root) => root,
@@ -991,7 +1009,8 @@ impl HostPipeline {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_VERTEX,
             }];
-            let mut gfx_ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+            let mut gfx_ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+            let mut gfx_links: Vec<(usize, usize)> = Vec::new();
             let mut gfx_samplers = Vec::new();
             let mut gfx_stages = Vec::new();
             let mut custom_vs_dxil: Option<Vec<u8>> = None;
@@ -1003,6 +1022,7 @@ impl HostPipeline {
                     aniso_point_mip_supported,
                     &mut gfx_params,
                     &mut gfx_ranges,
+                    &mut gfx_links,
                     &mut gfx_samplers,
                 )?);
             }
@@ -1013,6 +1033,7 @@ impl HostPipeline {
                     aniso_point_mip_supported,
                     &mut gfx_params,
                     &mut gfx_ranges,
+                    &mut gfx_links,
                     &mut gfx_samplers,
                 )?);
                 let t = &ps.translated()?.host;
@@ -1038,6 +1059,7 @@ impl HostPipeline {
             if crate::host::is_nvidia_adapter() {
                 dedup_static_sampler_max_lod(&mut gfx_samplers);
             }
+            bind_root_ranges(&mut gfx_params, &gfx_ranges, &gfx_links);
             let (root, root_blob) =
                 match root_signature(&host.device, &gfx_params, &gfx_samplers, false) {
                     Ok(root) => root,
@@ -1224,9 +1246,9 @@ impl HostPipeline {
 
         // The root signature the translated shaders' bindings define.
         let mut params: Vec<D3D12_ROOT_PARAMETER1> = Vec::new();
-        // The ranges table parameters point at, alive until the root
-        // signature is made.
-        let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        // Flat range buffer alive until the root signature is created (zero per-range Box).
+        let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE1> = Vec::new();
+        let mut range_links: Vec<(usize, usize)> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
@@ -1236,12 +1258,14 @@ impl HostPipeline {
                 aniso_point_mip_supported,
                 &mut params,
                 &mut ranges,
+                &mut range_links,
                 &mut samplers,
             )?);
         }
         if crate::host::is_nvidia_adapter() {
             dedup_static_sampler_max_lod(&mut samplers);
         }
+        bind_root_ranges(&mut params, &ranges, &range_links);
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
             Err(e) => {

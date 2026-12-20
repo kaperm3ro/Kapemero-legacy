@@ -333,6 +333,146 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
 }
 "#;
 
+/// Specialized single-record indirect argument clamp shader (`[numthreads(1, 1, 1)]`).
+///
+/// Ported from LARP `65640501` (`#514`, GPL-3.0-or-later): avoids `groupshared`
+/// arrays (`costs[64]`/`fits[64]`), both `GroupMemoryBarrierWithGroupSync()`
+/// stalls, and group-wide LDS atomics when clamping a single indirect record
+/// (`records == 1`). Ideal for Polaris GCN 4 Wave64 CUs (`VICTORY_INDIRECT_SINGLE_FAST=0`
+/// disables for A/B testing). Compiled internally by the host — 0% shader cache impact.
+const SOURCE_SINGLE: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer Clamp : register(b0) {
+    uint kind;
+    uint stride;
+    uint records;
+    uint args_offset;
+    uint has_count;
+    uint count_offset;
+    uint emu_verts;
+    uint emu_cap;
+};
+ByteAddressBuffer src_args : register(t0);
+ByteAddressBuffer count_buf : register(t1);
+RWByteAddressBuffer dst_args : register(u0);
+RWByteAddressBuffer budget : register(u1);
+static const uint BUDGET = 1u << 27;
+static const uint MOST_DRAW = 1u << 23;
+static const uint GROUPS = 1u << 20;
+
+[RootSignature(RS)]
+[numthreads(1, 1, 1)]
+void main() {
+    if ((has_count & 1u) != 0 && count_buf.Load(count_offset) == 0u) {
+        return;
+    }
+    bool ahead = (has_count & 2u) != 0;
+    uint src_at = args_offset;
+    uint cost = 0u;
+    uint asked = 0u;
+    uint2 draw_counts = uint2(0u, 0u);
+    uint3 groups = uint3(0u, 0u, 0u);
+
+    if (kind <= 1u) {
+        uint2 want = src_args.Load2(src_at);
+        if (ahead && (want.x > (1u << 24) || want.y > (1u << 24))) {
+            want = uint2(0u, 0u);
+        }
+        if (want.x >= MOST_DRAW) {
+            want = uint2(0u, 0u);
+        }
+        uint count = want.x;
+        uint instances = min(want.y, (1u << 26) / max(count, 1u));
+        cost = count * instances;
+        draw_counts = uint2(count, instances);
+    } else if (kind == 2u) {
+        uint3 g = src_args.Load3(src_at);
+        g = min(g, uint3(g.x <= WIDEST ? WIDEST : 65535u, 65535u, 65535u));
+        if ((g.y != 0u && g.x > GROUPS / g.y) || (g.z != 0u && g.x * g.y > GROUPS / g.z)) {
+            g = uint3(0u, 0u, 0u);
+        }
+        cost = g.x * g.y * g.z * 64u;
+        groups = g;
+    } else {
+        uint x = src_args.Load(src_at);
+        if (x <= 65535u) {
+            asked = x;
+            uint max_g = (kind == 11u) ? min(emu_cap, 65535u) : 65535u;
+            uint gx = min(x, max_g);
+            if (kind == 11u && gx == 0u) {
+                groups = uint3(0u, 0u, 0u);
+            } else {
+                cost = gx * 128u;
+                groups = uint3(gx, 1u, 1u);
+            }
+        }
+    }
+
+    bool over = false;
+    if (cost > 0u) {
+        uint before;
+        budget.InterlockedOr(0, 0, before);
+        bool fit = false;
+        [allow_uav_condition]
+        while (before < BUDGET) {
+            bool can_fit = (BUDGET - before) >= cost;
+            uint next = can_fit ? (before + cost) : (REST ? BUDGET : before);
+            if (next == before) {
+                break;
+            }
+            uint prev;
+            budget.InterlockedCompareExchange(0, before, next, prev);
+            if (prev == before) {
+                fit = can_fit;
+                break;
+            }
+            before = prev;
+        }
+        over = !fit;
+        uint told;
+        if (over) {
+            budget.InterlockedAdd(12, 1u, told);
+        }
+        if (cost >= (1u << 22)) {
+            budget.InterlockedMax(16, cost, told);
+        }
+    }
+
+    if (kind > 2u && asked > 0u) {
+        uint was;
+        budget.InterlockedMax(4, asked, was);
+        budget.InterlockedAdd(8, min(asked, 1u << 24), was);
+    }
+
+    if (kind <= 1u) {
+        if (over) {
+            draw_counts = uint2(0u, 0u);
+        }
+        dst_args.Store2(0u, draw_counts);
+        for (uint off = 8u; off < stride; off += 4u) {
+            dst_args.Store(off, src_args.Load(src_at + off));
+        }
+    } else if (kind == 11u) {
+        if (over) {
+            groups = uint3(0u, 0u, 0u);
+        }
+        dst_args.Store3(0u, groups);
+        dst_args.Store(12u, 0u);
+        dst_args.Store4(16u, EMU_DRAW(192u, groups.x));
+        dst_args.Store4(32u, EMU_DRAW(384u, groups.x));
+        dst_args.Store4(48u, EMU_DRAW(emu_verts, groups.x));
+    } else {
+        if (over) {
+            groups = uint3(0u, 0u, 0u);
+        }
+        dst_args.Store3(0u, groups);
+        for (uint off = 12u; off < stride; off += 4u) {
+            dst_args.Store(off, src_args.Load(src_at + off));
+        }
+    }
+}
+"#;
+
 const META_SOURCE: &str = r#"
 #define RS "RootConstants(num32BitConstants=2, b0), UAV(u0)"
 cbuffer MetaCtrl : register(b0) { uint mode; uint arg; };
@@ -370,6 +510,41 @@ unsafe impl Sync for Clamp {}
 /// CREDITS: TrustNo1/Darner commit bc1fc80 / larpcity/larp commit 81f6c0e (GPL-3).
 fn clamp_fits_on() -> bool {
     crate::live_off!(crate::switch::LiveFlag::ClampFits, "VICTORY_CLAMP_FITS")
+}
+
+/// Whether single-record indirect clamps use the barrier-free `[numthreads(1,1,1)]`
+/// shader (`VICTORY_INDIRECT_SINGLE_FAST=0` disables for A/B testing; default ON).
+fn single_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_SINGLE_FAST").is_none_or(|v| v != "0"))
+}
+
+fn clamp_single() -> Option<&'static Clamp> {
+    static SINGLE: std::sync::OnceLock<Option<Clamp>> = std::sync::OnceLock::new();
+    SINGLE
+        .get_or_init(|| {
+            let h = host()?;
+            match make_shader_for(&h.device, SOURCE_SINGLE, "clamp_single") {
+                Ok(c) => {
+                    tracing::info!("indirect: specialized single-record clamp shader active (VICTORY_INDIRECT_SINGLE_FAST=1)");
+                    Some(c)
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "single-record clamp shader failed; falling back to 64-lane clamp");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn clamp_for_records(records: u32) -> Option<&'static Clamp> {
+    if records == 1 && single_fast_on()
+        && let Some(single) = clamp_single()
+    {
+        return Some(single);
+    }
+    clamp()
 }
 
 fn clamp() -> Option<&'static Clamp> {
@@ -607,7 +782,7 @@ pub(crate) fn bound(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, count.map(|(_, off)| off))?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, budget, dst) = (clamp_for_records(spec.2)?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, count, spec, false).then_some(dst)
 }
 
@@ -627,7 +802,7 @@ pub(crate) fn bound_ahead(
     spec: (u32, u32, u32),
 ) -> Option<ID3D12Resource> {
     let bytes = validate_layout(spec, src.1, None)?;
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(bytes)?);
+    let (c, budget, dst) = (clamp_for_records(spec.2)?, list.budget()?, list.indirect_scratch(bytes)?);
     clamp_into(list, c, &dst, budget, src, None, spec, true).then_some(dst)
 }
 
@@ -648,7 +823,7 @@ pub(crate) fn bound_emu_mesh(
     let _ = validate_layout((EMU_MESH_KIND, src_stride, records), src.1, None)?;
     let dst_bytes = u64::from(EMU_MESH_SLOT_BYTES).checked_mul(u64::from(records))?;
     // (+64: an indexed draw of the last slot reads 4 bytes past it.)
-    let (c, budget, dst) = (clamp()?, list.budget()?, list.indirect_scratch(dst_bytes + 64)?);
+    let (c, budget, dst) = (clamp_for_records(records)?, list.budget()?, list.indirect_scratch(dst_bytes + 64)?);
     let before = list.indirect_state(&dst);
     let budget_res = indclamp_targeted_on().then(|| list.budget_resource()).flatten();
     if indclamp_targeted_on() {
@@ -1480,6 +1655,81 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+    }
+
+    #[test]
+    fn warp_single_record_clamp_matches_64lane_clamp() {
+        let Some(mut warp) = WarpHarness::new() else {
+            return;
+        };
+        let multi = make_for(&warp.device).expect("64-lane clamp shader must compile");
+        let single = make_shader_for(&warp.device, SOURCE_SINGLE, "clamp_single")
+            .expect("single-record clamp shader must compile");
+
+        let cases: &[(u32, u32, [u32; 5], u32, u32)] = &[
+            // DrawInstanced: normal record
+            (0, 16, [120, 4, 0, 7, 0], 0, 0),
+            // DrawIndexedInstanced: over MOST_DRAW (must zero)
+            (1, 20, [1 << 23, 2, 11, 22, 33], 0, 0),
+            // Dispatch: normal record
+            (2, 12, [64, 4, 2, 0, 0], 0, 0),
+            // Dispatch: X > 65535 on WARP clamps safely
+            (2, 12, [70_000, 1, 1, 0, 0], 0, 0),
+            // Emulated mesh (kind 11): packs 64 bytes with emu_verts=256, emu_cap=1024
+            (EMU_MESH_KIND, 12, [300, 0, 0, 0, 0], 256, 1024),
+        ];
+
+        for (idx, &(kind, stride, words, emu_verts, emu_cap)) in cases.iter().enumerate() {
+            let (src, src_ptr, _) = warp.shared_buffer(64);
+            let (dst_m, dst_m_ptr, _) = warp.shared_buffer(128);
+            let (dst_s, dst_s_ptr, _) = warp.shared_buffer(128);
+            let (_bud_m, bud_m_ptr, bud_m_gpu) = warp.shared_buffer(64);
+            let (_bud_s, bud_s_ptr, bud_s_gpu) = warp.shared_buffer(64);
+            // SAFETY: mapped scratch buffers owned by this test.
+            unsafe {
+                std::ptr::write_bytes(src_ptr, 0, 64);
+                std::ptr::write_bytes(dst_m_ptr, 0xCC, 128);
+                std::ptr::write_bytes(dst_s_ptr, 0xCC, 128);
+                std::ptr::write_bytes(bud_m_ptr, 0, 64);
+                std::ptr::write_bytes(bud_s_ptr, 0, 64);
+                for (i, &w) in words.iter().enumerate() {
+                    src_ptr.cast::<u32>().add(i).write_volatile(w);
+                }
+            }
+            assert!(record_clamp_emu(
+                &multi,
+                &warp.list,
+                (&dst_m, D3D12_RESOURCE_STATE_COMMON),
+                bud_m_gpu,
+                (&src, 0),
+                None,
+                (kind, stride, 1),
+                0,
+                (emu_verts, emu_cap),
+            ));
+            assert!(record_clamp_emu(
+                &single,
+                &warp.list,
+                (&dst_s, D3D12_RESOURCE_STATE_COMMON),
+                bud_s_gpu,
+                (&src, 0),
+                None,
+                (kind, stride, 1),
+                0,
+                (emu_verts, emu_cap),
+            ));
+            warp.submit_and_wait();
+            let check_words = if kind == EMU_MESH_KIND { 16 } else { (stride / 4) as usize };
+            // SAFETY: GPU finished writing both buffers.
+            unsafe {
+                let m_out: Vec<u32> = (0..check_words).map(|i| dst_m_ptr.cast::<u32>().add(i).read_volatile()).collect();
+                let s_out: Vec<u32> = (0..check_words).map(|i| dst_s_ptr.cast::<u32>().add(i).read_volatile()).collect();
+                assert_eq!(s_out, m_out, "case {idx} (kind={kind}) dst mismatch");
+                let m_bud: Vec<u32> = (0..5).map(|i| bud_m_ptr.cast::<u32>().add(i).read_volatile()).collect();
+                let s_bud: Vec<u32> = (0..5).map(|i| bud_s_ptr.cast::<u32>().add(i).read_volatile()).collect();
+                assert_eq!(s_bud, m_bud, "case {idx} (kind={kind}) budget mismatch");
+            }
+        }
     }
 
     /// What the passes over copies in the card's memory cost on the card

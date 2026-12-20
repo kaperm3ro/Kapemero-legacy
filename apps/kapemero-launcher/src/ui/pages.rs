@@ -66,6 +66,7 @@ pub struct UiState {
     pub status: String,
     pub status_warn: bool,
     pub report_path: String,
+    pub report_full_path: Option<std::path::PathBuf>,
     pub report_text: String,
     pub report_summary: Summary,
     pub version_label: String,
@@ -83,6 +84,7 @@ impl Default for UiState {
             status: "Pronto. Invariantes RX 580 e Sandy Bridge travados com segurança.".into(),
             status_warn: false,
             report_path: String::new(),
+            report_full_path: None,
             report_text: "Nenhum relatório de benchmark encontrado ainda.\nClique em \"Benchmark\" na aba Jogar ou Logs para medir FPS e GPU ms.".into(),
             report_summary: Summary::default(),
             version_label: "v0.1.0".into(),
@@ -445,9 +447,14 @@ fn draw_play_page(
     );
 
     // Primary CTA ("JOGAR") with pulsing pre-rendered radial glow + Benchmark pill.
-    let glow_a = 0.55 + 0.30 * pulse(anim.time(), 2.4);
+    let glow_a = if ui.game_running {
+        0.35
+    } else {
+        0.55 + 0.30 * pulse(anim.time(), 2.4)
+    };
     let cta_y = hero.bottom() - 78.0;
-    if widgets::cta_play(r, anim, inp, Rect::new(hero.x + 24.0, cta_y, 232.0, 54.0), "\u{25B6}   JOGAR", glow_a) {
+    let cta_label = if ui.game_running { "\u{25CF}  EM EXECUÇÃO" } else { "\u{25B6}   JOGAR" };
+    if widgets::cta_play(r, anim, inp, Rect::new(hero.x + 24.0, cta_y, 232.0, 54.0), cta_label, glow_a) {
         actions.push(Action::Play);
     }
     if widgets::secondary_btn(
@@ -715,12 +722,12 @@ fn draw_graphics_page(
             }
             cy += 42.0;
         }
-        if matches_query(&q, "escala render scale victory_render_scale resolucao interna")
-            && let Some(nv) = widgets::slider_row(r, anim, inp, "sl_scale", Rect::new(c1.x + 12.0, cy, c1.w - 24.0, 48.0), "Escala de Renderização", &format!("{:.2}x", cfg.render_scale), false, cfg.render_scale, SCALE_RANGE)
-        {
-            cfg.render_scale = (nv * 100.0).round() / 100.0;
+        if matches_query(&q, "escala render scale victory_render_scale resolucao interna") {
+            if let Some(nv) = widgets::slider_row(r, anim, inp, "sl_scale", Rect::new(c1.x + 12.0, cy, c1.w - 24.0, 48.0), "Escala de Renderização", &format!("{:.2}x", cfg.render_scale), false, cfg.render_scale, SCALE_RANGE) {
+                cfg.render_scale = (nv * 100.0).round() / 100.0;
+            }
+            cy += 52.0;
         }
-        cy += 52.0;
         if matches_query(&q, "nitidez sharpen victory_sharpen")
             && let Some(nv) = widgets::slider_row(r, anim, inp, "sl_sharp", Rect::new(c1.x + 12.0, cy, c1.w - 24.0, 48.0), "Nitidez (Sharpen)", &format!("{:.2}", cfg.sharpen), true, cfg.sharpen, SHARPEN_RANGE)
         {
@@ -731,12 +738,12 @@ fn draw_graphics_page(
         let c2 = widgets::card(r, anim, inp, "gfx_light", Rect::new(area.x + cw + 14.0, y, cw, ch), 24.0, false);
         r.text("ILUMINAÇÃO & APARÊNCIA (NO-RT)", Rect::new(c2.x + 20.0, c2.y + 14.0, 340.0, 20.0), Font::text(11.0, 700), col(theme::CORAL_PINK, 0.95), Align::Left);
         let mut ly = c2.y + 42.0;
-        if matches_query(&q, "luz ambiente ambient victory_ambient iluminacao")
-            && let Some(nv) = widgets::slider_row(r, anim, inp, "sl_amb", Rect::new(c2.x + 12.0, ly, c2.w - 24.0, 48.0), "Luz Ambiente", &format!("{:.2}", cfg.ambient), true, cfg.ambient, AMBIENT_RANGE)
-        {
-            cfg.ambient = (nv * 100.0).round() / 100.0;
+        if matches_query(&q, "luz ambiente ambient victory_ambient iluminacao") {
+            if let Some(nv) = widgets::slider_row(r, anim, inp, "sl_amb", Rect::new(c2.x + 12.0, ly, c2.w - 24.0, 48.0), "Luz Ambiente", &format!("{:.2}", cfg.ambient), true, cfg.ambient, AMBIENT_RANGE) {
+                cfg.ambient = (nv * 100.0).round() / 100.0;
+            }
+            ly += 52.0;
         }
-        ly += 52.0;
         if matches_query(&q, "aniso anisotropico filtro victory_aniso") {
             r.text("Filtro Anisotrópico", Rect::new(c2.x + 20.0, ly + 4.0, 180.0, 22.0), Font::text(12.5, 600), col(theme::TEXT, 1.0), Align::Left);
             let aniso_lbls = ["2x", "4x", "8x", "16x"];
@@ -811,12 +818,12 @@ fn draw_graphics_page(
         let left = widgets::card(r, anim, inp, "adv_engine", Rect::new(area.x, y, cw, ch), 24.0, false);
         r.text("AJUSTES AVANÇADOS & MOTOR", Rect::new(left.x + 20.0, left.y + 16.0, 320.0, 20.0), Font::text(11.0, 700), col(theme::CORAL_PINK, 0.95), Align::Left);
         let mut ay = left.y + 48.0;
-        if matches_query(&q, "ambient floor piso luz victory_ambient_floor")
-            && let Some(nv) = widgets::slider_row(r, anim, inp, "sl_floor", Rect::new(left.x + 14.0, ay, left.w - 28.0, 50.0), "Piso de Luz Ambiente", &format!("{:.2}", cfg.ambient_floor), false, cfg.ambient_floor, FLOOR_RANGE)
-        {
-            cfg.ambient_floor = (nv * 100.0).round() / 100.0;
+        if matches_query(&q, "ambient floor piso luz victory_ambient_floor") {
+            if let Some(nv) = widgets::slider_row(r, anim, inp, "sl_floor", Rect::new(left.x + 14.0, ay, left.w - 28.0, 50.0), "Piso de Luz Ambiente", &format!("{:.2}", cfg.ambient_floor), false, cfg.ambient_floor, FLOOR_RANGE) {
+                cfg.ambient_floor = (nv * 100.0).round() / 100.0;
+            }
+            ay += 58.0;
         }
-        ay += 58.0;
         let adv_toggles = [
             ("tg_half", "Sombras Half-Res (VICTORY_HALF_SHADOW)", "Alivia largura de banda da RX 580 8 GB", false, cfg.half_shadow, "half"),
             ("tg_gloss", "Correção Brilho de Piso (FLOOR_GLOSS_FIX)", "Evita reflexos estourados sem RT", false, cfg.floor_gloss_fix, "gloss"),
@@ -1047,8 +1054,12 @@ fn draw_logs_page(
     let body = Rect::new(rc.x + 22.0, rc.y + 44.0, rc.w - 44.0, rc.h - 60.0);
     r.fill_rr(body, 14.0, col(theme::BG0, 0.68));
     r.stroke_rr(body, 14.0, 0.9, col(theme::PURPLE, 0.42));
+    let line_count = ui.report_text.lines().count().max(1) as f32;
+    let max_scroll = (line_count * 17.5 - body.h + 48.0).max(0.0);
     if body.contains(inp.mx, inp.my) && inp.wheel != 0.0 {
-        ui.scroll = (ui.scroll - inp.wheel * 0.25).clamp(0.0, 1200.0);
+        ui.scroll = (ui.scroll - inp.wheel * 0.25).clamp(0.0, max_scroll);
+    } else if ui.scroll > max_scroll {
+        ui.scroll = max_scroll;
     }
     r.clip(body.inset(10.0));
     r.mono_paragraph(&ui.report_text, body.inset(14.0).offset(0.0, -ui.scroll), 12.0, col(theme::TEXT, 0.94));

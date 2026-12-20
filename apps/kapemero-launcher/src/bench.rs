@@ -1,11 +1,56 @@
 //! Starting the game (normal or benchmark) and summarising a benchmark log.
 
 use std::fs;
+use std::io::{BufRead, BufReader, Cursor};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::LauncherConfig;
 use crate::env::{build_env_map, build_live_skip_contents};
+
+const MAX_PREVIEW_LINES: usize = 400;
+const MAX_PREVIEW_BYTES: usize = 64 * 1024;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Strips surrounding whitespace and Explorer "Copy as path" quotes (`"..."`).
+pub fn sanitize_path(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if s.len() >= 2 && s.starts_with('"') && s.ends_with('"') {
+        s = &s[1..s.len() - 1];
+    }
+    s.trim()
+}
+
+/// Atomically writes `content` to `dest` via a sibling temporary file + rename so
+/// live readers (`victory.exe` polling `kapemero_live_skip.txt`) never see a truncated file.
+pub fn atomic_write(dest: &Path, content: &str) -> Result<(), String> {
+    let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("Falha ao criar pasta {}: {e}", parent.display()))?;
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("kapemero.tmp");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    fs::write(&tmp, content).map_err(|e| format!("Falha ao gravar temporário {}: {e}", tmp.display()))?;
+
+    let mut last_err = None;
+    for attempt in 0..4 {
+        match fs::rename(&tmp, dest) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < 3 {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(format!(
+        "Falha ao atualizar {}: {}",
+        dest.display(),
+        last_err.map_or_else(|| "erro desconhecido".into(), |e| e.to_string())
+    ))
+}
 
 pub struct Launch {
     pub child: Child,
@@ -21,19 +66,19 @@ pub struct BenchPaths {
 
 pub fn save_config(cfg: &LauncherConfig) -> Result<PathBuf, String> {
     let cfg_path = LauncherConfig::config_path();
-    fs::write(&cfg_path, cfg.to_kv_text()).map_err(|e| format!("Falha ao salvar {}: {e}", cfg_path.display()))?;
+    atomic_write(&cfg_path, &cfg.to_kv_text())?;
     write_live_skip(cfg)
 }
 
 /// Rewrites only the live control file (what the engine re-reads while the game runs).
 pub fn write_live_skip(cfg: &LauncherConfig) -> Result<PathBuf, String> {
     let p = LauncherConfig::live_skip_path();
-    fs::write(&p, build_live_skip_contents(cfg)).map_err(|e| format!("Falha ao gravar {}: {e}", p.display()))?;
+    atomic_write(&p, &build_live_skip_contents(cfg))?;
     Ok(p)
 }
 
 pub fn preflight(cfg: &LauncherConfig) -> Result<(), String> {
-    let victory = PathBuf::from(cfg.victory_exe.trim());
+    let victory = PathBuf::from(sanitize_path(&cfg.victory_exe));
     if !victory.is_file() {
         return Err(format!("Motor victory.exe não encontrado:\n{}", victory.display()));
     }
@@ -41,7 +86,7 @@ pub fn preflight(cfg: &LauncherConfig) -> Result<(), String> {
     if !core.is_file() {
         return Err(format!("D3D12Core.dll ausente ao lado do motor:\n{}\nCopie a pasta D3D12 para junto do victory.exe.", core.display()));
     }
-    let game = Path::new(cfg.game_exe.trim());
+    let game = Path::new(sanitize_path(&cfg.game_exe));
     if !game.is_file() {
         return Err(format!("Executável do GTA VI não encontrado:\n{}", game.display()));
     }
@@ -51,27 +96,29 @@ pub fn preflight(cfg: &LauncherConfig) -> Result<(), String> {
 pub fn launch(cfg: &LauncherConfig, benchmark: bool) -> Result<Launch, String> {
     preflight(cfg)?;
     let skip = save_config(cfg)?;
-    let victory = PathBuf::from(cfg.victory_exe.trim());
+    let victory = PathBuf::from(sanitize_path(&cfg.victory_exe));
+    let game_exe = sanitize_path(&cfg.game_exe);
     let work = victory.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf);
     let mut cmd = Command::new(&victory);
     cmd.current_dir(&work)
         .args(["run", "--execute", "--console", "series-s", "--preset", "kapemero-legacy"])
-        .arg(cfg.game_exe.trim());
+        .arg(game_exe);
     for (k, v) in build_env_map(cfg, &skip) {
         cmd.env(k, v);
     }
     let mut bench = None;
     if benchmark {
-        let dir = PathBuf::from(&cfg.log_dir);
+        let dir = PathBuf::from(sanitize_path(&cfg.log_dir));
         fs::create_dir_all(&dir).map_err(|e| format!("Pasta de logs: {e}"))?;
-        let ts = std::time::SystemTime::now()
+        let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+            .map_or(0, |d| d.as_millis());
+        let pid = std::process::id();
         let paths = BenchPaths {
-            stderr: dir.join(format!("launcher_bench_{ts}_stderr.txt")),
-            report: dir.join(format!("launcher_bench_{ts}_report.txt")),
+            stderr: dir.join(format!("launcher_bench_{ts_ms}_{pid}_stderr.txt")),
+            report: dir.join(format!("launcher_bench_{ts_ms}_{pid}_report.txt")),
         };
-        let out = fs::File::create(dir.join(format!("launcher_bench_{ts}_stdout.txt"))).map_err(|e| e.to_string())?;
+        let out = fs::File::create(dir.join(format!("launcher_bench_{ts_ms}_{pid}_stdout.txt"))).map_err(|e| e.to_string())?;
         let err = fs::File::create(&paths.stderr).map_err(|e| e.to_string())?;
         cmd.stdout(Stdio::from(out)).stderr(Stdio::from(err));
         bench = Some(paths);
@@ -124,11 +171,24 @@ pub struct Summary {
 }
 
 pub fn summarize(stderr_text: &str) -> Summary {
+    summarize_reader(Cursor::new(stderr_text.as_bytes()))
+}
+
+/// Streams a log or report line-by-line so multi-hundred-MB stderr logs never spike RAM.
+pub fn summarize_reader<R: BufRead>(mut reader: R) -> Summary {
     let mut s = Summary::default();
     let (mut fps, mut ms) = (Vec::new(), Vec::new());
     let mut header_vs_mesh: Option<usize> = None;
     let mut header_errors: Option<usize> = None;
-    for raw in stderr_text.lines() {
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        buf.clear();
+        let Ok(n) = reader.read_until(b'\n', &mut buf) else { break };
+        if n == 0 {
+            break;
+        }
+        let raw = String::from_utf8_lossy(&buf);
+        let raw = raw.trim_end_matches(['\r', '\n']);
         let line = strip_ansi(raw);
         // Handle pre-formatted report summary headers accurately (avoid counting "vs_mesh=true : 0 pipelines" as 1).
         if let Some(rest) = line.strip_prefix("vs_mesh=true")
@@ -179,6 +239,41 @@ pub fn summarize(stderr_text: &str) -> Summary {
     s
 }
 
+pub fn summarize_file(path: &Path) -> Summary {
+    let Ok(file) = fs::File::open(path) else {
+        return Summary::default();
+    };
+    summarize_reader(BufReader::with_capacity(64 * 1024, file))
+}
+
+/// Reads a bounded preview of a text report so DirectWrite never lays out megabytes per frame.
+pub fn read_preview_capped(path: &Path) -> std::io::Result<String> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut out = String::new();
+    let mut buf = Vec::with_capacity(256);
+    let mut lines = 0usize;
+    let mut truncated = false;
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        if lines >= MAX_PREVIEW_LINES || out.len() + line.len() > MAX_PREVIEW_BYTES {
+            truncated = true;
+            break;
+        }
+        out.push_str(&line);
+        lines += 1;
+    }
+    if truncated {
+        out.push_str("\n[... relatório truncado na prévia; clique em \"Abrir Relatório\" para ver completo ...]\n");
+    }
+    Ok(out)
+}
+
 pub fn report_text(s: &Summary, duration_s: f64, exit: i32) -> String {
     let mut t = format!("=== KAPEMERO LAUNCHER BENCHMARK ===\nDuração: {duration_s:.1} s | ExitCode: {exit}\n");
     t.push_str(&format!("Pipelines Mesh-VS: {} | Erros no log: {}\n", s.vs_mesh, s.errors));
@@ -197,10 +292,10 @@ pub fn report_text(s: &Summary, duration_s: f64, exit: i32) -> String {
 }
 
 pub fn write_report(paths: &BenchPaths, duration_s: f64, exit: i32) -> String {
-    let log = fs::read_to_string(&paths.stderr).unwrap_or_default();
-    let mut text = report_text(&summarize(&log), duration_s, exit);
+    let summary = summarize_file(&paths.stderr);
+    let mut text = report_text(&summary, duration_s, exit);
     text.push_str(&format!("Log: {}\n", paths.stderr.display()));
-    let _ = fs::write(&paths.report, &text);
+    let _ = atomic_write(&paths.report, &text);
     text
 }
 
@@ -249,5 +344,23 @@ mod tests {
         let s2 = summarize(rep2);
         assert_eq!(s2.vs_mesh, 1211);
         assert_eq!(s2.errors, 2);
+    }
+
+    #[test]
+    fn sanitize_path_strips_quotes_and_spaces() {
+        assert_eq!(sanitize_path(r#"  "E:\Grand Theft Auto VI\game.exe"  "#), r"E:\Grand Theft Auto VI\game.exe");
+        assert_eq!(sanitize_path(r"C:\GTA6_Work\victory.exe"), r"C:\GTA6_Work\victory.exe");
+    }
+
+    #[test]
+    fn atomic_write_and_capped_preview_work() {
+        let dir = std::env::temp_dir().join(format!("kapemero_bench_test_{}", std::process::id()));
+        let file = dir.join("sample.txt");
+        let big = (0..500).map(|i| format!("line {i:04}: some benchmark text\n")).collect::<String>();
+        atomic_write(&file, &big).expect("atomic write");
+        let preview = read_preview_capped(&file).expect("capped preview");
+        assert!(preview.contains("truncado na prévia"));
+        assert!(preview.lines().count() <= MAX_PREVIEW_LINES + 4);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

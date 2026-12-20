@@ -255,11 +255,35 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
 
 /// The submission has run.
 pub(super) fn give_back(memory: Memory) {
+    let cap = if crate::residency::shared_pressured() {
+        kept().min(32 << 20)
+    } else {
+        kept()
+    };
     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
     spare.push(memory);
     spare.sort_by_key(|m| std::cmp::Reverse(m.size));
     let mut dropped = Vec::new();
-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+    while spare.iter().map(|m| m.size).sum::<u64>() > cap {
+        dropped.push(spare.remove(0));
+    }
+    drop(spare);
+    for mem in dropped {
+        crate::host::retire_resource(mem.buffer);
+    }
+}
+
+/// Trims idle upload arenas in `SPARE` when host RAM or WDDM SHARED GPU memory is
+/// under pressure (drops all spares under critical pressure, or caps to 32 MiB).
+pub(super) fn trim_spare_under_pressure(critical: bool) {
+    let target = if critical { 0 } else { kept().min(32 << 20) };
+    let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.is_empty() {
+        return;
+    }
+    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+    let mut dropped = Vec::new();
+    while spare.iter().map(|m| m.size).sum::<u64>() > target {
         dropped.push(spare.remove(0));
     }
     drop(spare);

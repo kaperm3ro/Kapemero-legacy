@@ -905,6 +905,7 @@ fn sweep() {
     if crate::residency::pressured() && !backed_off {
         let before_shared = host().and_then(|h| h.video_memory()).map_or(0, |[_, _, _, s]| s);
         trim_spare_chunks();
+        send::trim_spare_under_pressure(critical || crate::residency::shared_critical());
         crate::texback::trim_spare();
         if trim_backoff && !critical && crate::residency::shared_pressured() {
             let after_shared = host().and_then(|h| h.video_memory()).map_or(before_shared, |[_, _, _, s]| s);
@@ -5816,6 +5817,7 @@ fn late_line(frames: f64) {
     crate::land::coalesce_line(frames);
     crate::copy_census::log(frames);
     crate::ram_census::log(frames);
+    crate::ram_census::log_mem_io_minute();
     crate::texture::fill_ahead_line(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -14099,27 +14101,53 @@ impl Host {
     }
 }
 
-/// Applies tiered WDDM residency priority via `ID3D12Device1::SetResidencyPriority`
-/// when live `@residency_priority=1` (startup default `VICTORY_RESIDENCY_PRIORITY`,
-/// default OFF). Zero-cost no-op when OFF or on devices without `ID3D12Device1`.
-/// CREDITS: TrustNo1/Darner commit 1712fee / larpcity/larp commit 6308c71 (GPL-3).
+/// Whether tiered WDDM `SetResidencyPriority` is active.
+/// Precedence: live `@residency_priority=0|1` > `VICTORY_RESIDENCY_PRIORITY=0|1` >
+/// auto-ON on `<= 8 GiB` VRAM GPUs (e.g. RX 580 8 GB on PCIe 2.0).
+/// CREDITS: TrustNo1/Darner 1712fee, larpcity/larp 6308c71, OceanDrive dd074dcf (GPL-3).
+fn residency_priority_on() -> bool {
+    if let Some(live) = crate::switch::live_override(crate::switch::LiveFlag::ResidencyPriority) {
+        return live;
+    }
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    match *ENV.get_or_init(|| crate::switch::env_override("VICTORY_RESIDENCY_PRIORITY")) {
+        Some(on) => on,
+        None => crate::residency::is_small_vram_host(),
+    }
+}
+
+fn set_pageable_residency_priority<T: Interface>(
+    device: &ID3D12Device,
+    obj: &T,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) {
+    if !residency_priority_on() {
+        return;
+    }
+    if let (Ok(dev1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), obj.cast::<ID3D12Pageable>()) {
+        let objects = [Some(pageable)];
+        let priorities = [priority];
+        // SAFETY: live device1 and pageable object; count is 1.
+        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
+    }
+}
+
+/// Applies tiered WDDM residency priority to a D3D12 resource.
 pub(crate) fn set_residency_priority(
     device: &ID3D12Device,
     resource: &ID3D12Resource,
     priority: D3D12_RESIDENCY_PRIORITY,
 ) {
-    if !crate::live_off!(
-        crate::switch::LiveFlag::ResidencyPriority,
-        "VICTORY_RESIDENCY_PRIORITY"
-    ) {
-        return;
-    }
-    if let (Ok(dev1), Ok(pageable)) = (device.cast::<ID3D12Device1>(), resource.cast::<ID3D12Pageable>()) {
-        let objects = [Some(pageable)];
-        let priorities = [priority];
-        // SAFETY: live device1 and pageable resource; count is 1.
-        let _ = unsafe { dev1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr()) };
-    }
+    set_pageable_residency_priority(device, resource, priority);
+}
+
+/// Applies tiered WDDM residency priority to a D3D12 heap (texture pool / L0 buffer pool).
+pub(crate) fn set_heap_residency_priority(
+    device: &ID3D12Device,
+    heap: &ID3D12Heap,
+    priority: D3D12_RESIDENCY_PRIORITY,
+) {
+    set_pageable_residency_priority(device, heap, priority);
 }
 
 /// The swap chain formats a presented texture can be copied into: its own

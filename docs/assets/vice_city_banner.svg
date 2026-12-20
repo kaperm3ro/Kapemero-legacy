@@ -1,0 +1,162 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-label="Kapemero-Legacy Vice City Big Update v0.2.0">
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#090512"/>
+      <stop offset="24%" stop-color="#1A0933"/>
+      <stop offset="50%" stop-color="#3B146B"/>
+      <stop offset="72%" stop-color="#7B208F"/>
+      <stop offset="86%" stop-color="#C9349B"/>
+      <stop offset="95%" stop-color="#F36A78"/>
+      <stop offset="100%" stop-color="#FF9B55"/>
+    </linearGradient>
+    <linearGradient id="sun" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFB456"/>
+      <stop offset="52%" stop-color="#FF9B55"/>
+      <stop offset="100%" stop-color="#F36A78"/>
+    </linearGradient>
+    <radialGradient id="sunGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFB456" stop-opacity="0.60"/>
+      <stop offset="45%" stop-color="#F36A78" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#3B146B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ocean" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#2F1054"/>
+      <stop offset="35%" stop-color="#190830"/>
+      <stop offset="100%" stop-color="#090512"/>
+    </linearGradient>
+    <linearGradient id="sig" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#C9349B"/>
+      <stop offset="50%" stop-color="#F36A78"/>
+      <stop offset="100%" stop-color="#FFB456"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3B146B"/>
+      <stop offset="40%" stop-color="#C9349B"/>
+      <stop offset="75%" stop-color="#F36A78"/>
+      <stop offset="100%" stop-color="#FFB456"/>
+    </linearGradient>
+    <clipPath id="rounded">
+      <rect x="0" y="0" width="1200" height="340" rx="22" ry="22"/>
+    </clipPath>
+    <clipPath id="aboveHorizon">
+      <rect x="0" y="0" width="1200" height="226"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#rounded)">
+    <!-- Sky -->
+    <rect x="0" y="0" width="1200" height="226" fill="url(#sky)"/>
+
+    <!-- Subtle stars -->
+    <g fill="#FFF5FA" opacity="0.55">
+      <circle cx="96" cy="38" r="1.2"/><circle cx="174" cy="64" r="0.9"/><circle cx="268" cy="28" r="1.4"/>
+      <circle cx="380" cy="48" r="1.0"/><circle cx="490" cy="24" r="1.2"/><circle cx="622" cy="40" r="1.1"/>
+      <circle cx="775" cy="30" r="1.4"/><circle cx="888" cy="54" r="1.0"/><circle cx="1010" cy="34" r="1.3"/>
+      <circle cx="1115" cy="56" r="0.9"/><circle cx="315" cy="86" r="0.8"/><circle cx="842" cy="82" r="0.9"/>
+    </g>
+
+    <!-- Solar halo + sunset disc -->
+    <ellipse cx="905" cy="206" rx="260" ry="155" fill="url(#sunGlow)"/>
+    <g clip-path="url(#aboveHorizon)">
+      <circle cx="905" cy="212" r="88" fill="url(#sun)"/>
+      <rect x="805" y="182" width="200" height="4.5" fill="#C9349B" opacity="0.35"/>
+      <rect x="805" y="194" width="200" height="6" fill="#C9349B" opacity="0.50"/>
+      <rect x="805" y="208" width="200" height="7.5" fill="#7B208F" opacity="0.65"/>
+      <rect x="805" y="220" width="200" height="6" fill="#3B146B" opacity="0.75"/>
+    </g>
+
+    <!-- Distant skyline -->
+    <g fill="#260E47" opacity="0.92">
+      <rect x="520" y="180" width="28" height="48"/><rect x="556" y="162" width="22" height="66"/>
+      <rect x="586" y="186" width="34" height="42"/><rect x="630" y="150" width="26" height="78"/>
+      <rect x="664" y="172" width="30" height="56"/><rect x="704" y="158" width="22" height="70"/>
+      <rect x="1008" y="164" width="28" height="64"/><rect x="1044" y="144" width="24" height="84"/>
+      <rect x="1076" y="170" width="32" height="58"/><rect x="1116" y="154" width="28" height="74"/>
+    </g>
+
+    <!-- Foreground skyline -->
+    <g fill="#120623">
+      <rect x="540" y="188" width="30" height="40"/><rect x="578" y="174" width="26" height="54"/>
+      <rect x="614" y="164" width="24" height="64"/><rect x="646" y="190" width="36" height="38"/>
+      <rect x="690" y="178" width="26" height="50"/><rect x="724" y="196" width="30" height="32"/>
+      <rect x="1026" y="176" width="26" height="52"/><rect x="1060" y="156" width="26" height="72"/>
+      <rect x="1096" y="182" width="34" height="46"/><rect x="1138" y="166" width="42" height="62"/>
+    </g>
+    <!-- Rooftop warm glints -->
+    <g fill="#FFB456" opacity="0.45">
+      <rect x="614" y="164" width="24" height="2"/><rect x="1060" y="156" width="26" height="2"/>
+      <rect x="578" y="174" width="26" height="1.5"/><rect x="1138" y="166" width="42" height="1.5"/>
+    </g>
+
+    <!-- Ocean bay -->
+    <rect x="0" y="226" width="1200" height="114" fill="url(#ocean)"/>
+
+    <!-- Sunset ocean shimmer -->
+    <g opacity="0.52">
+      <rect x="815" y="233" width="180" height="2.4" rx="1.2" fill="#FFB456"/>
+      <rect x="832" y="242" width="152" height="2.4" rx="1.2" fill="#FF9B55"/>
+      <rect x="824" y="252" width="160" height="2.6" rx="1.3" fill="#F87572"/>
+      <rect x="846" y="263" width="124" height="2.8" rx="1.4" fill="#F36A78"/>
+      <rect x="858" y="276" width="96" height="2.8" rx="1.4" fill="#C9349B"/>
+      <rect x="872" y="290" width="70" height="2.6" rx="1.3" fill="#C9349B" opacity="0.7"/>
+      <rect x="884" y="304" width="48" height="2.4" rx="1.2" fill="#7B208F" opacity="0.6"/>
+    </g>
+
+    <!-- Left dark scrim for ultra-crisp hero text -->
+    <rect x="0" y="0" width="760" height="340" fill="#090512" opacity="0.56"/>
+
+    <!-- Silhouetted Vice City palm on right edge -->
+    <g fill="#0A0414" stroke="#0A0414" stroke-linecap="round">
+      <path d="M 1164 345 Q 1120 220 1072 108" fill="none" stroke-width="11"/>
+      <path d="M 1072 108 Q 1002 74 962 128 Q 1020 104 1072 108 Z"/>
+      <path d="M 1072 108 Q 1020 52 978 72 Q 1026 84 1072 108 Z"/>
+      <path d="M 1072 108 Q 1070 42 1034 46 Q 1058 76 1072 108 Z"/>
+      <path d="M 1072 108 Q 1126 52 1172 80 Q 1118 88 1072 108 Z"/>
+      <path d="M 1072 108 Q 1148 92 1188 144 Q 1134 116 1072 108 Z"/>
+      <path d="M 1072 108 Q 1122 138 1138 190 Q 1104 148 1072 108 Z"/>
+    </g>
+
+    <!-- Pill badge -->
+    <rect x="52" y="42" width="318" height="30" rx="15" fill="#1A0A33" stroke="#C9349B" stroke-opacity="0.85" stroke-width="1.2"/>
+    <circle cx="72" cy="57" r="4.5" fill="#FFB456"/>
+    <text x="86" y="61" font-family="Segoe UI, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="1.4" fill="#F8EAF6">BIG UPDATE · v0.2.0 VICE CITY EDITION</text>
+
+    <!-- Main Title -->
+    <text x="52" y="138" font-family="Segoe UI, Arial, sans-serif" font-size="60" font-weight="800" letter-spacing="1.5" fill="#FFFFFF">KAPEMERO-LEGACY</text>
+    <rect x="52" y="152" width="490" height="4" rx="2" fill="url(#sig)"/>
+
+    <!-- Subtitle -->
+    <text x="52" y="190" font-family="Segoe UI, Arial, sans-serif" font-size="18.5" font-weight="600" fill="#F3D8EE">
+      Sandy Bridge (i7-2600 AVX1)  ·  RX 580 Polaris Wave64  ·  16 GB DDR3  ·  HDD + SSD Cache
+    </text>
+
+    <!-- Metric pills -->
+    <g font-family="Segoe UI, Arial, sans-serif" font-size="13" font-weight="700">
+      <rect x="52" y="220" width="194" height="38" rx="19" fill="#16092B" stroke="#F36A78" stroke-width="1.2"/>
+      <text x="149" y="244" text-anchor="middle" fill="#FFB456">3.8–5.5 FPS Nativo (3D)</text>
+
+      <rect x="258" y="220" width="214" height="38" rx="19" fill="#16092B" stroke="#C9349B" stroke-width="1.2"/>
+      <text x="365" y="244" text-anchor="middle" fill="#F8EAF6">FrameGen 2x/3x · 2.0 ms</text>
+
+      <rect x="484" y="220" width="198" height="38" rx="19" fill="#16092B" stroke="#FF9B55" stroke-width="1.2"/>
+      <text x="583" y="244" text-anchor="middle" fill="#FFB456">-45.8% CPU · -1.06 GB</text>
+    </g>
+
+    <!-- Footer palette bar -->
+    <text x="52" y="294" font-family="Segoe UI, Arial, sans-serif" font-size="12.5" font-weight="600" fill="#C4A8D8">
+      Novo KapemeroLauncher Direct2D  ·  mimalloc  ·  Mesh-VS  ·  Indirect Clamp Wave64  ·  WDDM Residency  ·  DirectStorage LRU
+    </text>
+    <g transform="translate(52, 308)">
+      <rect x="0" y="0" width="52" height="6" rx="3" fill="#3B146B"/>
+      <rect x="58" y="0" width="52" height="6" rx="3" fill="#7B208F"/>
+      <rect x="116" y="0" width="52" height="6" rx="3" fill="#C9349B"/>
+      <rect x="174" y="0" width="52" height="6" rx="3" fill="#F36A78"/>
+      <rect x="232" y="0" width="52" height="6" rx="3" fill="#F87572"/>
+      <rect x="290" y="0" width="52" height="6" rx="3" fill="#FF9B55"/>
+      <rect x="348" y="0" width="52" height="6" rx="3" fill="#FFB456"/>
+    </g>
+
+    <!-- Outer gradient rim -->
+    <rect x="1" y="1" width="1198" height="338" rx="21" ry="21" fill="none" stroke="url(#rim)" stroke-width="2" opacity="0.85"/>
+  </g>
+</svg>

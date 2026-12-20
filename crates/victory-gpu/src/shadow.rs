@@ -823,7 +823,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
         let Some((_, written)) = crate::watch::writes(start, end, true) else {
             continue;
         };
-        let written: std::collections::HashMap<usize, u64> = written.into_iter().collect();
+        let written: FastMap<usize, u64> = written.into_iter().collect();
         let copied = shadow.copied.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for (i, &at) in copied.iter().enumerate() {
             let page = start / PAGE + i;
@@ -1116,8 +1116,98 @@ pub(crate) fn relay_fetched(number: u64) {
 /// of the first flight's copy-back removed it while the second was still
 /// writing: the next refresh would have put title bytes over what the
 /// second flight's shaders were writing.
+/// Non-cryptographic FxHash for internal shadow maps/sets (replaces SipHash on
+/// integer/address-range keys; ported from VODKA `b8671759` `#4270`, GPL-3.0-or-later).
 #[derive(Default)]
-struct Flights(std::collections::HashMap<(usize, usize), (u32, u64)>);
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        let mut chunks = bytes.chunks_exact(8);
+        for c in &mut chunks {
+            let v = u64::from_ne_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+            h = (h.rotate_left(5) ^ v).wrapping_mul(K);
+        }
+        for &b in chunks.remainder() {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ (i as u64)).wrapping_mul(K);
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(K);
+    }
+}
+
+type FastBuildHasher = std::hash::BuildHasherDefault<FastHasher>;
+type FastMap<K, V> = std::collections::HashMap<K, V, FastBuildHasher>;
+type FastSet<K> = std::collections::HashSet<K, FastBuildHasher>;
+
+thread_local! {
+    static SCRATCH_WRITES_BUF: std::cell::RefCell<Vec<(usize, u64)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Re-entrancy-safe, unwind-safe thread-local scratch buffer for `watch::writes_into`
+/// (adapted from VODKA `b8671759` `#4270`, GPL-3.0-or-later). Releases backing memory
+/// if a single spike grew past `KEEP_BYTES` (256 KiB).
+struct ScratchWrites(Vec<(usize, u64)>);
+
+impl ScratchWrites {
+    const KEEP_BYTES: usize = 256 * 1024;
+
+    fn take() -> Self {
+        let v = SCRATCH_WRITES_BUF.with(|cell| {
+            cell.try_borrow_mut().map(|mut b| std::mem::take(&mut *b)).unwrap_or_default()
+        });
+        Self(v)
+    }
+}
+
+impl std::ops::Deref for ScratchWrites {
+    type Target = Vec<(usize, u64)>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ScratchWrites {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ScratchWrites {
+    fn drop(&mut self) {
+        self.0.clear();
+        let cap_bytes = self.0.capacity().saturating_mul(std::mem::size_of::<(usize, u64)>());
+        if cap_bytes <= Self::KEEP_BYTES {
+            let _ = SCRATCH_WRITES_BUF.try_with(|cell| {
+                if let Ok(mut b) = cell.try_borrow_mut()
+                    && b.capacity() < self.0.capacity()
+                {
+                    *b = std::mem::take(&mut self.0);
+                }
+            });
+        }
+    }
+}
+
+#[derive(Default)]
+struct Flights(FastMap<(usize, usize), (u32, u64)>);
 
 impl Flights {
     /// Submission `number` declares `range`: counted once for it, however
@@ -3976,7 +4066,7 @@ static WINDOW_REUSE_SAVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// sorted oldest first; one copy standing under several keys counts once.
 fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
     let mut left = 0u64;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: FastSet<usize> = FastSet::default();
     for &(_, bytes, id) in entries {
         if seen.insert(id) {
             left = left.saturating_add(bytes);
@@ -4069,16 +4159,16 @@ pub(crate) fn let_go_idle() {
         }
         // One copy can stand under several keys (e.g. `VICTORY_WINDOW_REUSE=1`).
         // Only `LOOSE` holds it iff `Arc::strong_count == key_count`.
-        let mut key_counts: std::collections::HashMap<usize, usize> =
-            std::collections::HashMap::with_capacity(map.len());
-        let mut keys_by_id: std::collections::HashMap<usize, Vec<(u64, u64)>> =
-            std::collections::HashMap::new();
+        let mut key_counts: FastMap<usize, usize> =
+            FastMap::with_capacity_and_hasher(map.len(), FastBuildHasher::default());
+        let mut keys_by_id: FastMap<usize, Vec<(u64, u64)>> = FastMap::default();
         for (&key, s) in map.iter() {
             let id = Arc::as_ptr(s) as usize;
             *key_counts.entry(id).or_insert(0) += 1;
             keys_by_id.entry(id).or_default().push(key);
         }
-        let mut seen = std::collections::HashSet::with_capacity(key_counts.len());
+        let mut seen: FastSet<usize> =
+            FastSet::with_capacity_and_hasher(key_counts.len(), FastBuildHasher::default());
         let mut total_unique_bytes = 0u64;
         // (used, len, id)
         let mut idle_eligible: Vec<(u64, u64, usize)> = Vec::new();
@@ -4107,7 +4197,8 @@ pub(crate) fn let_go_idle() {
         };
         let mut victim_ids: Vec<usize> = Vec::with_capacity(idle_victims.len());
         let mut idle_evicted_bytes = 0u64;
-        let mut idle_victim_set = std::collections::HashSet::with_capacity(idle_victims.len());
+        let mut idle_victim_set: FastSet<usize> =
+            FastSet::with_capacity_and_hasher(idle_victims.len(), FastBuildHasher::default());
         for i in idle_victims {
             let (_, len, id) = idle_eligible[i];
             idle_evicted_bytes = idle_evicted_bytes.saturating_add(len);
@@ -4180,7 +4271,7 @@ pub(crate) fn memory() -> [u64; 6] {
     let (windows, window_bytes) = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: FastSet<usize> = FastSet::default();
         let bytes: u64 = loose
             .values()
             .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
@@ -4950,6 +5041,7 @@ impl Shadow {
         let busy = if crate::watch::light() { joined(busy) } else { busy };
         let base = start / PAGE;
         UNDER_NS[9].fetch_add(1, Ordering::Relaxed);
+        let mut written = ScratchWrites::take();
         for (a, e) in busy {
             let t = std::time::Instant::now();
             // As the refresh itself asks (`update_free`): the journal if
@@ -4958,7 +5050,7 @@ impl Shadow {
             // of view memory, which is guarded and not write-watched, and
             // those were all of run 99's cases: the flights were settled
             // 4-5 times a frame for "0 pages looked at".
-            let Some((now, written)) = crate::watch::writes(a, e, true) else {
+            let Some(now) = crate::watch::writes_into(a, e, true, &mut written) else {
                 note_stale(1);
                 return true;
             };
@@ -5567,11 +5659,13 @@ impl Shadow {
     /// shader writes.
     fn update_free(&self, from: usize, to: usize) -> usize {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
-            if let Some((now, written)) = crate::watch::writes(from, to, true) {
+            let mut written = ScratchWrites::take();
+            if let Some(now) = crate::watch::writes_into(from, to, true, &mut written) {
                 // (A range whose blocks rest after a write has no guard now.)
                 let guarded = crate::watch::guarded(from, to) || self.watched.load(Ordering::Relaxed) == GUARDED;
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
+                drop(written);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -7615,8 +7709,7 @@ fn reap_contained_unheld(
     if sub_keys.is_empty() {
         return Vec::new();
     }
-    let mut sub_by_id: std::collections::HashMap<usize, Vec<(u64, u64)>> =
-        std::collections::HashMap::new();
+    let mut sub_by_id: FastMap<usize, Vec<(u64, u64)>> = FastMap::default();
     for key in sub_keys {
         if let Some(s) = map.get(&key) {
             let id = Arc::as_ptr(s) as usize;
@@ -8123,12 +8216,13 @@ pub(crate) fn ram_census_stats() -> ShadowRamStats {
     let mut loose_upload_bytes = 0u64;
     let mut loose_default_bytes = 0u64;
     if let Ok(loose) = LOOSE.try_read() {
-        let mut key_counts: std::collections::HashMap<usize, usize> =
-            std::collections::HashMap::with_capacity(loose.len());
+        let mut key_counts: FastMap<usize, usize> =
+            FastMap::with_capacity_and_hasher(loose.len(), FastBuildHasher::default());
         for s in loose.values() {
             *key_counts.entry(Arc::as_ptr(s) as usize).or_insert(0) += 1;
         }
-        let mut seen = std::collections::HashSet::with_capacity(key_counts.len());
+        let mut seen: FastSet<usize> =
+            FastSet::with_capacity_and_hasher(key_counts.len(), FastBuildHasher::default());
         for s in loose.values() {
             let id = Arc::as_ptr(s) as usize;
             if !seen.insert(id) {

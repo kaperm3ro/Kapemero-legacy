@@ -8,7 +8,10 @@ use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY
 use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
+use crate::bench::sanitize_path;
 use crate::config::LauncherConfig;
+
+const MAX_SCAN_DEPTH: usize = 16;
 
 #[derive(Clone, Default, Debug)]
 pub struct Health {
@@ -99,19 +102,31 @@ fn ram_mb() -> u64 {
     if unsafe { GlobalMemoryStatusEx(&mut m) }.is_ok() { m.ullTotalPhys >> 20 } else { 0 }
 }
 
-/// Bytes and file count under `path` (recursive; a missing folder is 0).
+/// Bytes and file count under `path` (bounded recursion; skips symlinks/junctions to avoid NTFS loops).
 pub fn dir_stats(path: &Path) -> (u64, usize) {
+    dir_stats_inner(path, 0)
+}
+
+fn dir_stats_inner(path: &Path, depth: usize) -> (u64, usize) {
+    if depth >= MAX_SCAN_DEPTH {
+        return (0, 0);
+    }
     let Ok(entries) = std::fs::read_dir(path) else { return (0, 0) };
     let (mut bytes, mut files) = (0u64, 0usize);
     for e in entries.flatten() {
         let Ok(ft) = e.file_type() else { continue };
+        if ft.is_symlink() {
+            continue;
+        }
         if ft.is_dir() {
-            let (b, f) = dir_stats(&e.path());
-            bytes += b;
-            files += f;
-        } else if let Ok(m) = e.metadata() {
-            bytes += m.len();
-            files += 1;
+            let (b, f) = dir_stats_inner(&e.path(), depth + 1);
+            bytes = bytes.saturating_add(b);
+            files = files.saturating_add(f);
+        } else if ft.is_file()
+            && let Ok(m) = e.metadata()
+        {
+            bytes = bytes.saturating_add(m.len());
+            files = files.saturating_add(1);
         }
     }
     (bytes, files)
@@ -121,15 +136,28 @@ fn local_app_data() -> PathBuf {
     std::env::var_os("LOCALAPPDATA").map_or_else(|| PathBuf::from("."), PathBuf::from)
 }
 
-/// Fast part: hardware, privileges, file existence.
+/// Zero-I/O instant probe safe for UI startup (<0.2 ms, never touches HDD or DXGI).
+pub fn probe_instant() -> Health {
+    Health {
+        scanned: false,
+        admin: is_elevated(),
+        cpu: cpu_name(),
+        gpu: "Detectando GPU...".into(),
+        ram_mb: ram_mb(),
+        ..Health::default()
+    }
+}
+
+/// Hardware + path existence probe (runs off UI thread so spun-down HDDs never freeze the window).
 pub fn probe_static(cfg: &LauncherConfig) -> Health {
     let (gpu, vram_mb) = gpu_info();
-    let victory = PathBuf::from(cfg.victory_exe.trim());
+    let victory = PathBuf::from(sanitize_path(&cfg.victory_exe));
+    let game = Path::new(sanitize_path(&cfg.game_exe));
     Health {
         scanned: false,
         admin: is_elevated(),
         agility_ok: victory.parent().is_some_and(|p| p.join("D3D12").join("D3D12Core.dll").is_file()),
-        game_ok: Path::new(cfg.game_exe.trim()).is_file(),
+        game_ok: game.is_file(),
         victory_ok: victory.is_file(),
         cpu: cpu_name(),
         gpu,
@@ -146,11 +174,17 @@ pub fn scan_caches(cfg: &LauncherConfig, mut h: Health) -> Health {
     h.shader_files = f;
     let (b, _) = dir_stats(&local_app_data().join("AMD").join("DxCache"));
     h.dx_mb = b as f64 / 1_048_576.0;
-    let stream = Path::new(cfg.stream_cache_dir.trim());
+    let stream = Path::new(sanitize_path(&cfg.stream_cache_dir));
     h.stream_ok = stream.is_dir();
     let (b, f) = dir_stats(stream);
     h.stream_gb = b as f64 / 1_073_741_824.0;
     h.stream_files = f;
     h.scanned = true;
     h
+}
+
+/// Full background probe (hardware + paths + cache scan), strictly off UI thread.
+pub fn probe_full(cfg: &LauncherConfig) -> Health {
+    let base = probe_static(cfg);
+    scan_caches(cfg, base)
 }

@@ -88,7 +88,7 @@ pub(crate) fn xmem_snapshot() -> [u64; 5] {
 }
 
 #[cfg(windows)]
-fn process_memory_bytes() -> (u64, u64) {
+fn process_memory_stats() -> (u64, u64, u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut c = PROCESS_MEMORY_COUNTERS {
@@ -97,7 +97,79 @@ fn process_memory_bytes() -> (u64, u64) {
     };
     // SAFETY: our own process and a sized structure.
     unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.PagefileUsage as u64, c.WorkingSetSize as u64)
+    (
+        c.PagefileUsage as u64,
+        c.WorkingSetSize as u64,
+        c.PeakWorkingSetSize as u64,
+        u64::from(c.PageFaultCount),
+    )
+}
+
+#[cfg(windows)]
+fn process_io_bytes() -> (u64, u64) {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS};
+    // SAFETY: zero-initialized IO_COUNTERS passed to Win32 GetProcessIoCounters.
+    let mut io: IO_COUNTERS = unsafe { std::mem::zeroed() };
+    if unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut io) } != 0 {
+        (io.ReadTransferCount, io.WriteTransferCount)
+    } else {
+        (0, 0)
+    }
+}
+
+/// Optional 60-second memory/pagefile/disk-I/O pressure log (`VICTORY_MEM_IO_LOG=1`,
+/// default OFF; adapted from LARP `281b0733` `#409`, GPL-3.0-or-later).
+/// Zero cost when off; helps verify 16 GB DDR3 + SSD pagefile headroom without thrashing.
+#[cfg(windows)]
+pub(crate) fn log_mem_io_minute() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_MEM_IO_LOG").is_some_and(|v| v == "1")) {
+        return;
+    }
+    const PERIOD_MS: u64 = 60_000;
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static PREV_IO_READ: AtomicU64 = AtomicU64::new(0);
+    static PREV_IO_WRITE: AtomicU64 = AtomicU64::new(0);
+    static PREV_FAULTS: AtomicU64 = AtomicU64::new(0);
+
+    let now = crate::host::now_ms();
+    let prev = LAST_MS.load(Ordering::Relaxed);
+    if prev != 0 && now.saturating_sub(prev) < PERIOD_MS {
+        return;
+    }
+    if LAST_MS
+        .compare_exchange(prev, now.max(1), Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+
+    let (commit, ws, peak_ws, faults) = process_memory_stats();
+    let (io_r, io_w) = process_io_bytes();
+    let (avail_phys, avail_commit) = crate::residency::memory_headroom_bytes();
+    let [vram_budget, vram_used, _, vram_shared] =
+        crate::host::made_host().and_then(|h| h.video_memory()).unwrap_or_default();
+
+    let d_r = io_r.saturating_sub(PREV_IO_READ.swap(io_r, Ordering::Relaxed));
+    let d_w = io_w.saturating_sub(PREV_IO_WRITE.swap(io_w, Ordering::Relaxed));
+    let d_f = faults.saturating_sub(PREV_FAULTS.swap(faults, Ordering::Relaxed));
+
+    tracing::info!(
+        "mem/io 60s (VICTORY_MEM_IO_LOG=1): commit={:.0}MB ws={:.0}MB(peak={:.0}MB) \
+         avail_phys={:.0}MB avail_commit={:.0}MB | vram={:.0}/{:.0}MB shared={:.0}MB | \
+         delta60s: io_read={:.1}MB io_write={:.1}MB page_faults={}",
+        mb(commit),
+        mb(ws),
+        mb(peak_ws),
+        mb(avail_phys),
+        mb(avail_commit),
+        mb(vram_used),
+        mb(vram_budget),
+        mb(vram_shared),
+        mb(d_r),
+        mb(d_w),
+        d_f,
+    );
 }
 
 #[cfg(windows)]
@@ -125,7 +197,8 @@ pub(crate) fn log(_frames: f64) {
         return;
     }
 
-    let (proc_priv, proc_ws) = process_memory_bytes();
+    let (proc_priv, proc_ws, _peak_ws, proc_faults) = process_memory_stats();
+    let (io_read, io_write) = process_io_bytes();
     let [vram_budget, vram_used, _, vram_shared] =
         crate::host::made_host().and_then(|h| h.video_memory()).unwrap_or_default();
 
@@ -178,7 +251,8 @@ pub(crate) fn log(_frames: f64) {
          [12]panel_forget={}({:.2}MB) \
          [13]port_desc_leak={}({:.2}MB) | \
          vram_sw: drop_mips_saved={:.0}MB compact_freed={:.0}MB(blks={},moved={:.0}MB) \
-         card_over_line={:.0}MB stage_lim_trim={:.0}MB(blks={},grow_blk={})",
+         card_over_line={:.0}MB stage_lim_trim={:.0}MB(blks={},grow_blk={}) | \
+         io_r={:.0}MB io_w={:.0}MB pf={}",
         mb(proc_priv),
         mb(proc_ws),
         mb(vram_used),
@@ -244,6 +318,9 @@ pub(crate) fn log(_frames: f64) {
         mb(stage_lim[2]),
         stage_lim[1],
         stage_lim[0],
+        mb(io_read),
+        mb(io_write),
+        proc_faults,
     );
 }
 

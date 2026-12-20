@@ -1586,24 +1586,49 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         return into_destination(request, size, |out| read_into(request, out).map(|()| size))
             .map_err(|hr| fail(hr, "copying"));
     }
-    let ssd_cache_target = if (options & MEMORY_SOURCE) == 0 {
-        kapemero_hdd::ssd_cache::SsdStreamCache::global().and_then(|cache| {
-            // SAFETY: non-null `Instance<File>` owned by the queued request.
-            let files = &unsafe { &*(request.source as *const Instance<File>) }.state.files;
-            if files.cache_id == 0 {
-                return None;
-            }
-            Some((
+    let file_cache_id = if (options & MEMORY_SOURCE) == 0 {
+        // SAFETY: non-null `Instance<File>` owned by the queued request.
+        unsafe { &*(request.source as *const Instance<File>) }.state.files.cache_id
+    } else {
+        0
+    };
+    let inflate_lru_key = if file_cache_id != 0 && (options & ZLIB) != 0 && bc == 0 {
+        Some(crate::modules::dstorage_cache::InflateKey {
+            file_id: file_cache_id,
+            offset: request.offset,
+            source_size: request.source_size,
+            dest_size: request.destination_size,
+        })
+    } else {
+        None
+    };
+
+    if let Some(lru_key) = inflate_lru_key
+        && let Some(cache) = crate::modules::dstorage_cache::global()
+        && let Some(decoded) = cache.get(&lru_key)
+        && decoded.len() <= size
+    {
+        let n = decoded.len();
+        into_destination(request, size, |out| {
+            out[..n].copy_from_slice(&decoded);
+            Ok(n)
+        })?;
+        return Ok(());
+    }
+
+    let ssd_cache_target = if file_cache_id != 0 {
+        kapemero_hdd::ssd_cache::SsdStreamCache::global().map(|cache| {
+            (
                 cache,
                 kapemero_hdd::ssd_cache::StreamKey {
-                    file_id: files.cache_id,
+                    file_id: file_cache_id,
                     offset: request.offset,
                     source_size: request.source_size,
                     dest_size: request.destination_size,
                     transform: (options & (ZLIB | BCPACK)) as u32,
                     intermediate_size: request.intermediate_size,
                 },
-            ))
+            )
         })
     } else {
         None
@@ -1613,6 +1638,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         if let Some(decoded) = cache.get_vec(&key) {
             let n = decoded.len();
             if n <= size {
+                if let Some(lru_key) = inflate_lru_key
+                    && let Some(lru) = crate::modules::dstorage_cache::global()
+                {
+                    lru.put(lru_key, &decoded);
+                }
                 into_destination(request, size, |out| {
                     out[..n].copy_from_slice(&decoded);
                     Ok(n)
@@ -1640,6 +1670,11 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
                 .map_err(|e| fail(INVALID_DATA, &e.to_string()))?,
             None => inflate(&source, out).map_err(|hr| fail(hr, "zlib"))?,
         };
+        if let Some(lru_key) = inflate_lru_key
+            && let Some(lru) = crate::modules::dstorage_cache::global()
+        {
+            lru.put(lru_key, &out[..written]);
+        }
         if let Some((cache, key)) = ssd_cache_target {
             cache.put(key, &out[..written]);
         }

@@ -54,6 +54,9 @@ pub fn build_env_map(cfg: &LauncherConfig, skip_file: &Path) -> BTreeMap<String,
     put("VICTORY_CARD_COMPARE_EVERY", "30".into());
     put("VICTORY_CARD_COMPARE_HOT_SPAN", "90".into());
     put("VICTORY_CARD_COMPARE_EVERY_AHEAD", "1".into());
+    put("VICTORY_INDIRECT_SINGLE_FAST", "1".into());
+    put("VICTORY_RESIDENCY_PRIORITY", "1".into());
+    put("VICTORY_DSTORAGE_INFLATE_CACHE_MB", "32".into());
     put("VICTORY_LOG", "info".into());
 
     put("VICTORY_OUTPUT", cfg.output().into());
@@ -107,6 +110,9 @@ mod tests {
         assert_eq!(env["VICTORY_ANISO"], "2");
         assert_eq!(env["VICTORY_TEXTURE_DROP_MIPS"], "2");
         assert_eq!(env["VICTORY_IGPU_FG_DEVICE"], "same");
+        assert_eq!(env["VICTORY_INDIRECT_SINGLE_FAST"], "1");
+        assert_eq!(env["VICTORY_RESIDENCY_PRIORITY"], "1");
+        assert_eq!(env["VICTORY_DSTORAGE_INFLATE_CACHE_MB"], "32");
     }
 
     #[test]

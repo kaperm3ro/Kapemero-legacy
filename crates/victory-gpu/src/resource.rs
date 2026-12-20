@@ -152,6 +152,75 @@ pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
     })
 }
 
+/// Bounded 4-way sharded cache for normalized console texture layouts
+/// (adapted from VODKA `a389ba2b` / PengVIn `92932246`, GPL-3.0-or-later).
+/// Uses full `TextureDesc` equality and constructs layouts outside shard locks.
+mod layout_cache {
+    use std::sync::{Mutex, OnceLock};
+    use victory_formats::texture::{Dimension, Texture, TextureDesc};
+
+    const SHARDS: usize = 32;
+    const WAYS: usize = 4;
+
+    struct Shard {
+        entries: [Option<(TextureDesc, Option<Texture>)>; WAYS],
+        next: usize,
+    }
+
+    impl Shard {
+        const fn new() -> Self {
+            Self { entries: [const { None }; WAYS], next: 0 }
+        }
+    }
+
+    fn shards() -> &'static [Mutex<Shard>; SHARDS] {
+        static CACHE: OnceLock<[Mutex<Shard>; SHARDS]> = OnceLock::new();
+        CACHE.get_or_init(|| std::array::from_fn(|_| Mutex::new(Shard::new())))
+    }
+
+    fn shard_index(d: &TextureDesc) -> usize {
+        let dim = match d.dimension {
+            Dimension::Tex1d => 1u64,
+            Dimension::Tex2d => 2,
+            Dimension::Tex3d => 3,
+        };
+        let mut h = dim
+            ^ (u64::from(d.width).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+            ^ (u64::from(d.height).wrapping_mul(0xbf58_476d_1ce4_e5b9))
+            ^ (u64::from(d.depth_or_array).wrapping_mul(0x94d0_49bb_1331_11eb))
+            ^ ((u64::from(d.mips) << 32) | u64::from(d.format))
+            ^ ((u64::from(d.samples) << 16) | u64::from(d.swizzle.0));
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        h ^= h >> 33;
+        (h as usize) & (SHARDS - 1)
+    }
+
+    pub(super) fn get_or_build(desc: TextureDesc) -> Option<Texture> {
+        let shard = &shards()[shard_index(&desc)];
+        {
+            let guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in guard.entries.iter().flatten() {
+                if *k == desc {
+                    return v.clone();
+                }
+            }
+        }
+        // Build outside the shard lock so concurrent texture placements do not stall.
+        let built = Texture::new(&desc).ok();
+        let mut guard = shard.lock().unwrap_or_else(|e| e.into_inner());
+        for (k, v) in guard.entries.iter().flatten() {
+            if *k == desc {
+                return v.clone();
+            }
+        }
+        let slot = guard.next;
+        guard.next = (slot + 1) & (WAYS - 1);
+        guard.entries[slot] = Some((desc, built.clone()));
+        built
+    }
+}
+
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`victory-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
@@ -176,7 +245,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    layout_cache::get_or_build(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -186,7 +255,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -1397,17 +1465,33 @@ pub(crate) fn read_live_max(text: &str) {
 /// Only 2D single-slice textures the title fills (`fills`), at least 512 texels
 /// on their shorter side with `mip_levels >= 5`, whose sides halve cleanly into
 /// whole 4-texel blocks.
+/// Opt-in adaptive mip-limit bump (`VICTORY_ADAPTIVE_MIPS=1`; default OFF):
+/// adapted from VODKA `cac12de8` (`#1296`, GPL-3.0-or-later). Under critical
+/// local VRAM pressure (`>= 91%` or `< 600 MiB` free on 8 GB cards), bumps
+/// `drop_levels` by +1 (capped at 2) for newly created large world textures
+/// (>= 512 px, `fills(desc)` only — never render targets/depth/small faces).
+#[cfg(windows)]
+fn adaptive_mips_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ADAPTIVE_MIPS").is_some_and(|v| v == "1"))
+}
+
 #[cfg(windows)]
 pub(crate) fn drop_levels(desc: &ResourceDesc) -> u32 {
     static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    let n = *N.get_or_init(|| {
+    let base = *N.get_or_init(|| {
         std::env::var("VICTORY_TEXTURE_DROP_MIPS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(0)
             .min(4)
     });
-    drop_levels_with(desc, n)
+    let effective = if adaptive_mips_on() && crate::residency::vram_critical() {
+        base.max(base.saturating_add(1).min(2))
+    } else {
+        base
+    };
+    drop_levels_with(desc, effective)
 }
 
 #[cfg(any(windows, test))]

@@ -25,15 +25,20 @@ use std::cell::RefCell;
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
+    BeginPaint, CreateRoundRectRgn, DeleteObject, EndPaint, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST,
     MONITORINFO, MonitorFromWindow, PAINTSTRUCT, SetWindowRgn, ValidateRect,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleHandleW, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
+};
+use windows::Win32::System::Threading::{
+    INFINITE, OpenProcess, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+};
 use windows::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
@@ -41,16 +46,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GetClientRect, GetMessageW, HICON,
-    HTCAPTION, IDYES, KillTimer, MB_ICONERROR, MB_ICONWARNING, MB_OK, MB_YESNO, MESSAGEBOX_STYLE,
-    MSG, MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_MINIMIZE,
-    SW_RESTORE, SW_SHOW, SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    HTCAPTION, IDCANCEL, IDYES, IsIconic, IsWindow, KillTimer, MB_ICONERROR, MB_ICONWARNING,
+    MB_OK, MB_YESNO, MB_YESNOCANCEL, MESSAGEBOX_STYLE, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    SendMessageW, SetForegroundWindow, SetTimer, ShowWindow, TranslateMessage, WINDOW_EX_STYLE,
+    WM_ACTIVATE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_MINIMIZEBOX,
     WS_POPUP, WS_SYSMENU, WS_VISIBLE,
 };
@@ -60,7 +66,7 @@ use config::LauncherConfig;
 use health::Health;
 use ui::anim::Anim;
 use ui::banner::{self, WIN_H, WIN_W};
-use ui::gfx::{Gfx, Res};
+use ui::gfx::{ComGuard, Gfx, Res};
 use ui::pages::{self, Action, GraphicsMode, Tab, UiState};
 use ui::tray;
 use ui::widgets::Input;
@@ -73,9 +79,19 @@ const WM_MOUSELEAVE: u32 = 0x02A3;
 const VK_BACK: usize = 0x08;
 const VK_ESCAPE: usize = 0x1B;
 
-static PENDING_HEALTH: Mutex<Option<Health>> = Mutex::new(None);
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static HEALTH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static HEALTH_RETRY: AtomicBool = AtomicBool::new(false);
+static HEALTH_GEN: AtomicU64 = AtomicU64::new(0);
+static PENDING_HEALTH_CFG: Mutex<Option<LauncherConfig>> = Mutex::new(None);
+static REPORT_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static REPORT_RETRY: AtomicBool = AtomicBool::new(false);
+static REPORT_GEN: AtomicU64 = AtomicU64::new(0);
+static PENDING_REPORT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+static PENDING_HEALTH: Mutex<Option<(u64, Health)>> = Mutex::new(None);
 static PENDING_GAME_RESULT: Mutex<Option<(i32, Option<String>)>> = Mutex::new(None);
-static PENDING_REPORT: Mutex<Option<(String, String, bench::Summary)>> = Mutex::new(None);
+static PENDING_REPORT: Mutex<Option<(u64, String, PathBuf, String, bench::Summary)>> = Mutex::new(None);
 
 struct App {
     hwnd: HWND,
@@ -83,6 +99,12 @@ struct App {
     icon: HICON,
     tray_added: bool,
     tracking_mouse: bool,
+    minimized: bool,
+    hidden_to_tray: bool,
+    active: bool,
+    game_pid: Option<u32>,
+    last_mx: f32,
+    last_my: f32,
     timer_ms: u32,
     gfx: Option<Gfx>,
     res: Option<Res>,
@@ -108,18 +130,67 @@ fn msg_box(hwnd: HWND, text: &str, title: &str, flags: u32) -> i32 {
     unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), PCWSTR(c.as_ptr()), MESSAGEBOX_STYLE(flags)).0 }
 }
 
-fn open_shell(target: &Path) {
+/// Process-local DLL search restriction (ported from VODKA `1b586687`/`b6eba2c4`):
+/// blocks proxy DLLs beside `KapemeroLauncher.exe` without affecting child `victory.exe`.
+fn restrict_dll_search() {
+    // SAFETY: process-local Win32 call; returns cleanly on all supported Windows 10/11 builds.
+    unsafe {
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+fn post_if_live(hwnd_raw: usize, msg: u32) {
+    if SHUTTING_DOWN.load(Ordering::Acquire) {
+        return;
+    }
+    let hwnd = HWND(hwnd_raw as *mut _);
+    // SAFETY: validates window existence before posting from worker thread.
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+        }
+    }
+}
+
+fn terminate_pid(pid: u32) {
+    // SAFETY: best-effort termination only after explicit user confirmation.
+    unsafe {
+        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, pid) {
+            let _ = TerminateProcess(h, 1);
+            let _ = CloseHandle(h);
+        }
+    }
+}
+
+fn open_shell(target: &Path) -> Result<(), String> {
     let p = HSTRING::from(target.as_os_str());
     // SAFETY: delegates folder/file open to Windows shell.
-    unsafe {
-        let _ = ShellExecuteW(None, w!("open"), &p, PCWSTR::null(), PCWSTR::null(), SW_SHOW);
+    let res = unsafe { ShellExecuteW(None, w!("open"), &p, PCWSTR::null(), PCWSTR::null(), SW_SHOW) };
+    if (res.0 as usize) <= 32 {
+        Err(format!("Não foi possível abrir: {}", target.display()))
+    } else {
+        Ok(())
     }
 }
 
 fn browse_exe(owner: HWND, title: &str, current: &str) -> Option<String> {
+    let clean = bench::sanitize_path(current);
+    let cur_path = Path::new(clean);
+    let init_dir = cur_path
+        .parent()
+        .filter(|p| p.is_dir())
+        .map(|p| wide_z(&p.to_string_lossy()));
+
+    // Keep lpstrFile clean (file name only when file exists) so GetOpenFileNameW never
+    // fails silently with FNERR_INVALIDFILENAME on stale/nonexistent paths.
     let mut buf = vec![0u16; 1024];
-    for (d, s) in buf.iter_mut().zip(current.encode_utf16()) {
-        *d = s;
+    let max_chars = buf.len() - 1;
+    if cur_path.is_file()
+        && let Some(fname) = cur_path.file_name().and_then(|n| n.to_str())
+    {
+        for (d, s) in buf.iter_mut().zip(fname.encode_utf16().take(max_chars)) {
+            *d = s;
+        }
     }
     let filter: Vec<u16> = "Executável (*.exe)\0*.exe\0Todos (*.*)\0*.*\0\0".encode_utf16().collect();
     let title_w = wide_z(title);
@@ -129,11 +200,12 @@ fn browse_exe(owner: HWND, title: &str, current: &str) -> Option<String> {
         lpstrFilter: PCWSTR(filter.as_ptr()),
         lpstrFile: windows::core::PWSTR(buf.as_mut_ptr()),
         nMaxFile: buf.len() as u32,
+        lpstrInitialDir: init_dir.as_ref().map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr())),
         lpstrTitle: PCWSTR(title_w.as_ptr()),
         Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
         ..Default::default()
     };
-    // SAFETY: properly sized OPENFILENAMEW with live buffer.
+    // SAFETY: properly sized OPENFILENAMEW with live buffers.
     if unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
         Some(String::from_utf16_lossy(&buf[..len]))
@@ -160,8 +232,8 @@ fn apply_rounded_corners(hwnd: HWND, dpi: f32) {
         let h = px_from_dip(WIN_H, dpi);
         let r = px_from_dip(18.0, dpi) * 2;
         let rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r, r);
-        if !rgn.is_invalid() {
-            let _ = SetWindowRgn(hwnd, Some(rgn), true);
+        if !rgn.is_invalid() && SetWindowRgn(hwnd, Some(rgn), true) == 0 {
+            let _ = DeleteObject(rgn.into());
         }
     }
 }
@@ -196,15 +268,27 @@ impl App {
         self.gfx = None;
     }
 
+    fn stop_timer(&mut self) {
+        if self.timer_ms != 0 {
+            // SAFETY: kills our own window timer.
+            unsafe {
+                let _ = KillTimer(Some(self.hwnd), TIMER_ANIM);
+            }
+            self.timer_ms = 0;
+        }
+    }
+
     fn update_timer(&mut self, moving: bool) {
-        let want = if self.ui.game_running {
-            0
+        // SAFETY: queries minimized state of our own HWND.
+        let iconic = unsafe { IsIconic(self.hwnd).as_bool() };
+        let want = if self.ui.game_running || self.hidden_to_tray || self.minimized || iconic {
+            0 // Strictly 0% CPU timer wakeups while game runs, hidden, or minimized
         } else if moving {
             16
-        } else if self.ui.tab == Tab::Play {
-            33 // ~30 fps glow pulse on hero CTA only
+        } else if self.ui.tab == Tab::Play && self.active {
+            33 // ~30 fps glow pulse on hero CTA only while window is foreground/active
         } else {
-            0 // 0% CPU when idle on Gráficos / Hardware / Logs
+            0 // 0% CPU when unfocused or idle on Gráficos / Hardware / Logs
         };
         if want != self.timer_ms {
             // SAFETY: manages timer on our own HWND.
@@ -220,7 +304,33 @@ impl App {
         }
     }
 
+    fn hide_to_tray_low_mem(&mut self) {
+        self.hidden_to_tray = true;
+        self.stop_timer();
+        self.release_graphics();
+        // SAFETY: hides window to tray cleanly.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+        tray::freeze_for_game();
+    }
+
+    fn restore_from_tray(&mut self) {
+        self.hidden_to_tray = false;
+        self.minimized = false;
+        // SAFETY: restores window cleanly.
+        unsafe {
+            let _ = ShowWindow(self.hwnd, SW_SHOW);
+            let _ = ShowWindow(self.hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(self.hwnd);
+        }
+        self.invalidate();
+    }
+
     fn invalidate(&self) {
+        if self.hidden_to_tray {
+            return;
+        }
         // SAFETY: invalidates our own HWND for WM_PAINT.
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(self.hwnd), None, false);
@@ -228,48 +338,95 @@ impl App {
     }
 
     fn spawn_health_scan(&self) {
-        let cfg = self.cfg.clone();
-        let h_init = self.health.clone();
+        let _ = HEALTH_GEN.fetch_add(1, Ordering::AcqRel);
+        *PENDING_HEALTH_CFG.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.cfg.clone());
+        if HEALTH_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            HEALTH_RETRY.store(true, Ordering::Release);
+            return;
+        }
         let hwnd_raw = self.hwnd.0 as usize;
         std::thread::spawn(move || {
-            let updated = health::scan_caches(&cfg, h_init);
-            *PENDING_HEALTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(updated);
-            // SAFETY: notifies UI thread with HWND.
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_HEALTH_READY, WPARAM(0), LPARAM(0));
+            loop {
+                HEALTH_RETRY.store(false, Ordering::Release);
+                let seq = HEALTH_GEN.load(Ordering::Acquire);
+                let Some(cfg) = PENDING_HEALTH_CFG.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                    break;
+                };
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    break;
+                }
+                let updated = health::probe_full(&cfg);
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    break;
+                }
+                let mut slot = PENDING_HEALTH.lock().unwrap_or_else(|e| e.into_inner());
+                if slot.as_ref().is_none_or(|(prev_seq, _)| seq >= *prev_seq) {
+                    *slot = Some((seq, updated));
+                }
+                drop(slot);
+                post_if_live(hwnd_raw, WM_HEALTH_READY);
+                if !HEALTH_RETRY.load(Ordering::Acquire) {
+                    break;
+                }
             }
+            HEALTH_IN_FLIGHT.store(false, Ordering::Release);
         });
     }
 
     fn spawn_report_load(&self) {
-        let log_dir = PathBuf::from(&self.cfg.log_dir);
+        let _ = REPORT_GEN.fetch_add(1, Ordering::AcqRel);
+        *PENDING_REPORT_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(PathBuf::from(bench::sanitize_path(&self.cfg.log_dir)));
+        if REPORT_IN_FLIGHT.swap(true, Ordering::AcqRel) {
+            REPORT_RETRY.store(true, Ordering::Release);
+            return;
+        }
         let hwnd_raw = self.hwnd.0 as usize;
         std::thread::spawn(move || {
-            if let Some(p) = bench::latest_report(&log_dir)
-                && let Ok(text) = std::fs::read_to_string(&p)
-            {
-                let mut sum = bench::summarize(&text);
-                if sum.samples == 0
-                    && let Some(stderr_line) = text.lines().find(|l| l.starts_with("Log:") || l.starts_with("Log completo:"))
-                {
-                    let sp = stderr_line.split_once(':').map(|(_, r)| r.trim()).unwrap_or("");
-                    if let Ok(st) = std::fs::read_to_string(sp) {
-                        sum = bench::summarize(&st);
-                    }
+            loop {
+                REPORT_RETRY.store(false, Ordering::Release);
+                let seq = REPORT_GEN.load(Ordering::Acquire);
+                let Some(log_dir) = PENDING_REPORT_DIR.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+                    break;
+                };
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    break;
                 }
-                let name = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                *PENDING_REPORT.lock().unwrap_or_else(|e| e.into_inner()) = Some((name, text, sum));
-                // SAFETY: notifies UI thread.
-                unsafe {
-                    let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), WM_REPORT_READY, WPARAM(0), LPARAM(0));
+                let found = bench::latest_report(&log_dir).and_then(|p| {
+                    let text = bench::read_preview_capped(&p).ok()?;
+                    let mut sum = bench::summarize(&text);
+                    if sum.samples == 0
+                        && let Some(stderr_line) = text.lines().find(|l| l.starts_with("Log:") || l.starts_with("Log completo:"))
+                    {
+                        let sp = bench::sanitize_path(stderr_line.split_once(':').map(|(_, r)| r).unwrap_or(""));
+                        if !sp.is_empty() {
+                            sum = bench::summarize_file(Path::new(sp));
+                        }
+                    }
+                    let name = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    Some((name, p, text, sum))
+                });
+                if SHUTTING_DOWN.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Some((name, full_path, text, sum)) = found {
+                    let mut slot = PENDING_REPORT.lock().unwrap_or_else(|e| e.into_inner());
+                    if slot.as_ref().is_none_or(|(prev_seq, ..)| seq >= *prev_seq) {
+                        *slot = Some((seq, name, full_path, text, sum));
+                    }
+                    drop(slot);
+                    post_if_live(hwnd_raw, WM_REPORT_READY);
+                }
+                if !REPORT_RETRY.load(Ordering::Acquire) {
+                    break;
                 }
             }
+            REPORT_IN_FLIGHT.store(false, Ordering::Release);
         });
     }
 
     fn paint(&mut self) {
-        if self.ui.game_running {
-            // SAFETY: validates area with zero GPU work while frozen in game mode.
+        if self.hidden_to_tray {
+            // SAFETY: validates area with zero GPU work while hidden in tray.
             unsafe {
                 let _ = ValidateRect(Some(self.hwnd), None);
             }
@@ -299,16 +456,25 @@ impl App {
 
     fn handle_action(&mut self, action: Action) {
         match action {
-            Action::Minimize => unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
-            },
+            Action::Minimize => {
+                if self.ui.game_running {
+                    // Return to zero-RAM tray mode while game runs.
+                    self.hide_to_tray_low_mem();
+                } else {
+                    self.minimized = true;
+                    self.stop_timer();
+                    unsafe {
+                        let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                    }
+                }
+            }
             Action::Close => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             Action::Save => match bench::save_config(&self.cfg) {
                 Ok(p) => {
                     self.ui.set_status(format!("Configuração salva ({})", p.file_name().unwrap_or_default().to_string_lossy()), false);
-                    self.health = health::probe_static(&self.cfg);
+                    self.health.scanned = false;
                     self.spawn_health_scan();
                 }
                 Err(e) => {
@@ -333,49 +499,64 @@ impl App {
                 Err(e) => self.ui.set_status(e, true),
             },
             Action::OpenLogs => {
-                let d = PathBuf::from(&self.cfg.log_dir);
+                let d = PathBuf::from(bench::sanitize_path(&self.cfg.log_dir));
                 let _ = std::fs::create_dir_all(&d);
-                open_shell(&d);
-            }
-            Action::OpenSkip => {
-                if let Ok(p) = bench::write_live_skip(&self.cfg) {
-                    open_shell(&p);
+                if let Err(e) = open_shell(&d) {
+                    self.ui.set_status(e, true);
                 }
             }
+            Action::OpenSkip => match bench::write_live_skip(&self.cfg) {
+                Ok(p) => {
+                    if let Err(e) = open_shell(&p) {
+                        self.ui.set_status(e, true);
+                    }
+                }
+                Err(e) => self.ui.set_status(e, true),
+            },
             Action::OpenShaders => {
                 if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-                    open_shell(&PathBuf::from(local).join("victory"));
+                    let p = PathBuf::from(local).join("victory");
+                    if let Err(e) = open_shell(&p) {
+                        self.ui.set_status(e, true);
+                    }
                 }
             }
             Action::OpenStreamCache => {
-                open_shell(Path::new(&self.cfg.stream_cache_dir));
+                let p = PathBuf::from(bench::sanitize_path(&self.cfg.stream_cache_dir));
+                if let Err(e) = open_shell(&p) {
+                    self.ui.set_status(e, true);
+                }
             }
             Action::RescanCaches => {
-                self.health = health::probe_static(&self.cfg);
                 self.health.scanned = false;
-                self.ui.set_status("Verificando caches SSD e shaders...", false);
+                self.ui.set_status("Verificando hardware, caches SSD e shaders...", false);
                 self.spawn_health_scan();
             }
             Action::RefreshReport => {
                 self.spawn_report_load();
-                self.ui.set_status("Relatório mais recente carregado.", false);
+                self.ui.set_status("Atualizando relatório mais recente...", false);
             }
             Action::OpenLatestReport => {
-                if let Some(p) = bench::latest_report(Path::new(&self.cfg.log_dir)) {
-                    open_shell(&p);
+                if let Some(ref p) = self.ui.report_full_path {
+                    if let Err(e) = open_shell(p) {
+                        self.ui.set_status(e, true);
+                    }
+                } else {
+                    self.ui.set_status("Nenhum relatório encontrado ainda.", true);
+                    self.spawn_report_load();
                 }
             }
             Action::BrowseGame => {
                 if let Some(p) = browse_exe(self.hwnd, "Selecionar game_scarlett_master.exe", &self.cfg.game_exe) {
                     self.cfg.game_exe = p;
-                    self.health = health::probe_static(&self.cfg);
+                    self.health.scanned = false;
                     self.spawn_health_scan();
                 }
             }
             Action::BrowseVictory => {
                 if let Some(p) = browse_exe(self.hwnd, "Selecionar victory.exe", &self.cfg.victory_exe) {
                     self.cfg.victory_exe = p;
-                    self.health = health::probe_static(&self.cfg);
+                    self.health.scanned = false;
                     self.spawn_health_scan();
                 }
             }
@@ -412,8 +593,7 @@ impl App {
         // Mandatory game-mode freeze: pause 100% of animations, release D2D/DWrite/bitmaps,
         // drop process priority to IDLE, trim working set, and hide to system tray.
         self.ui.game_running = true;
-        self.update_timer(false);
-        self.release_graphics();
+        self.game_pid = Some(launched.child.id());
 
         let tip = if benchmark {
             format!("GTA VI em Benchmark · FG {}", self.cfg.fg_label())
@@ -426,11 +606,7 @@ impl App {
         } else {
             tray::update_tray(self.hwnd, self.icon, &tip);
         }
-        // SAFETY: hides window to tray cleanly.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_HIDE);
-        }
-        tray::freeze_for_game();
+        self.hide_to_tray_low_mem();
 
         let hwnd_raw = self.hwnd.0 as usize;
         std::thread::spawn(move || {
@@ -444,16 +620,17 @@ impl App {
             }
             let code = child.wait().ok().and_then(|s| s.code()).unwrap_or(-1);
             let report = launched.bench.map(|b| bench::write_report(&b, started.elapsed().as_secs_f64(), code));
-            *PENDING_GAME_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((code, report));
-            // SAFETY: notifies UI thread that game exited.
-            unsafe {
-                let _ = PostMessageW(Some(HWND(hwnd_raw as *mut _)), tray::WM_GAME_DONE, WPARAM(0), LPARAM(0));
+            if !SHUTTING_DOWN.load(Ordering::Acquire) {
+                *PENDING_GAME_RESULT.lock().unwrap_or_else(|e| e.into_inner()) = Some((code, report));
+                post_if_live(hwnd_raw, tray::WM_GAME_DONE);
             }
         });
     }
 
     fn on_game_done(&mut self) {
         self.ui.game_running = false;
+        self.game_pid = None;
+        self.hidden_to_tray = false;
         tray::restore_after_game();
         if self.tray_added {
             tray::remove_tray(self.hwnd);
@@ -471,13 +648,7 @@ impl App {
             }
         }
         self.spawn_health_scan();
-        // SAFETY: restores window after game exit.
-        unsafe {
-            let _ = ShowWindow(self.hwnd, SW_SHOW);
-            let _ = ShowWindow(self.hwnd, SW_RESTORE);
-            let _ = SetForegroundWindow(self.hwnd);
-        }
-        self.invalidate();
+        self.restore_from_tray();
     }
 }
 
@@ -520,6 +691,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     let (mx, my) = mouse_xy(lp, app.dpi);
+                    let moved = (mx - app.last_mx).abs() >= 1.5 || (my - app.last_my).abs() >= 1.5;
                     app.inp.mx = mx;
                     app.inp.my = my;
                     if !app.tracking_mouse {
@@ -534,7 +706,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                             app.tracking_mouse = true;
                         }
                     }
-                    app.invalidate();
+                    if app.inp.active_slider.is_some() || moved {
+                        app.last_mx = mx;
+                        app.last_my = my;
+                        app.invalidate();
+                    }
                 }
             });
             return LRESULT(0);
@@ -543,10 +719,14 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.tracking_mouse = false;
-                    app.inp.mx = -100.0;
-                    app.inp.my = -100.0;
-                    app.inp.tooltip = None;
-                    app.invalidate();
+                    if app.inp.active_slider.is_none() {
+                        app.inp.mx = -100.0;
+                        app.inp.my = -100.0;
+                        app.inp.tooltip = None;
+                        app.last_mx = -100.0;
+                        app.last_my = -100.0;
+                        app.invalidate();
+                    }
                 }
             });
             return LRESULT(0);
@@ -558,6 +738,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let (mx, my) = mouse_xy(lp, app.dpi);
                     app.inp.mx = mx;
                     app.inp.my = my;
+                    app.last_mx = mx;
+                    app.last_my = my;
                     app.inp.down = true;
                     app.inp.pressed = true;
                     // Drag borderless window only on empty top-bar space.
@@ -579,10 +761,19 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     let _ = ReleaseCapture();
                     SendMessageW(hwnd, WM_NCLBUTTONDOWN, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(0)));
                 }
+            } else {
+                // SAFETY: captures pointer so slider releases outside the window are always observed.
+                unsafe {
+                    SetCapture(hwnd);
+                }
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            // SAFETY: balanced with SetCapture on WM_LBUTTONDOWN.
+            unsafe {
+                let _ = ReleaseCapture();
+            }
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     let (mx, my) = mouse_xy(lp, app.dpi);
@@ -592,6 +783,25 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     app.inp.released = true;
                     app.inp.active_slider = None;
                     app.invalidate();
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.inp.down = false;
+                    app.inp.active_slider = None;
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_ACTIVATE => {
+            let active = (wp.0 & 0xFFFF) != 0;
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.active = active;
+                    app.update_timer(false);
                 }
             });
             return LRESULT(0);
@@ -656,22 +866,26 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_SIZE => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut()
-                    && let Some(ref res) = app.res
-                    && let Some(ref hrt) = res.hwnd_rt
-                {
-                    let pw = (lp.0 & 0xFFFF) as u32;
-                    let ph = ((lp.0 >> 16) & 0xFFFF) as u32;
-                    if pw > 0 && ph > 0 {
-                        // SAFETY: valid resize of hwnd render target.
-                        let _ = unsafe { hrt.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: pw, height: ph }) };
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.minimized = wp.0 as u32 == SIZE_MINIMIZED;
+                    app.update_timer(false);
+                    if !app.minimized
+                        && let Some(ref res) = app.res
+                        && let Some(ref hrt) = res.hwnd_rt
+                    {
+                        let pw = (lp.0 & 0xFFFF) as u32;
+                        let ph = ((lp.0 >> 16) & 0xFFFF) as u32;
+                        if pw > 0 && ph > 0 {
+                            // SAFETY: valid resize of hwnd render target.
+                            let _ = unsafe { hrt.Resize(&windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U { width: pw, height: ph }) };
+                        }
                     }
                 }
             });
             return LRESULT(0);
         }
         WM_HEALTH_READY => {
-            if let Some(h) = PENDING_HEALTH.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some((_, h)) = PENDING_HEALTH.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 APP.with(|cell| {
                     if let Some(app) = cell.borrow_mut().as_mut() {
                         app.health = h;
@@ -682,10 +896,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_REPORT_READY => {
-            if let Some((name, text, sum)) = PENDING_REPORT.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if let Some((_, name, full_path, text, sum)) = PENDING_REPORT.lock().unwrap_or_else(|e| e.into_inner()).take() {
                 APP.with(|cell| {
                     if let Some(app) = cell.borrow_mut().as_mut() {
                         app.ui.report_path = name;
+                        app.ui.report_full_path = Some(full_path);
                         app.ui.report_text = text;
                         app.ui.report_summary = sum;
                         app.invalidate();
@@ -711,12 +926,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     }
                 });
             } else if ev == WM_LBUTTONDBLCLK {
-                // SAFETY: restores window on tray double-click.
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    let _ = ShowWindow(hwnd, SW_RESTORE);
-                    let _ = SetForegroundWindow(hwnd);
-                }
+                APP.with(|cell| {
+                    if let Some(app) = cell.borrow_mut().as_mut() {
+                        app.restore_from_tray();
+                    }
+                });
             }
             return LRESULT(0);
         }
@@ -725,11 +939,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     match id {
-                        tray::CMD_OPEN => unsafe {
-                            let _ = ShowWindow(hwnd, SW_SHOW);
-                            let _ = ShowWindow(hwnd, SW_RESTORE);
-                            let _ = SetForegroundWindow(hwnd);
-                        },
+                        tray::CMD_OPEN => {
+                            app.restore_from_tray();
+                        }
                         tray::CMD_FG_OFF => {
                             app.cfg.fg_mode_idx = 0;
                             app.handle_action(Action::ApplyLive);
@@ -768,8 +980,30 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             return LRESULT(0);
         }
         WM_CLOSE => {
+            let running_pid = APP.with(|cell| cell.borrow().as_ref().and_then(|a| if a.ui.game_running { a.game_pid } else { None }));
+            if let Some(pid) = running_pid {
+                let ans = msg_box(
+                    hwnd,
+                    "O GTA VI ainda está em execução.\n\nSim: encerrar GTA VI e fechar o launcher.\nNão: manter GTA VI rodando e fechar apenas o launcher.\nCancelar: continuar na bandeja.",
+                    "Kapemero Launcher — Jogo em execução",
+                    MB_YESNOCANCEL.0 | MB_ICONWARNING.0,
+                );
+                if ans == IDCANCEL.0 {
+                    APP.with(|cell| {
+                        if let Some(app) = cell.borrow_mut().as_mut() {
+                            app.hide_to_tray_low_mem();
+                        }
+                    });
+                    return LRESULT(0);
+                }
+                if ans == IDYES.0 {
+                    terminate_pid(pid);
+                }
+            }
+            SHUTTING_DOWN.store(true, Ordering::Release);
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.stop_timer();
                     let _ = bench::save_config(&app.cfg);
                     if app.tray_added {
                         tray::remove_tray(hwnd);
@@ -797,6 +1031,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
 }
 
 fn render_snapshots(out_dir: &Path) -> Result<(), String> {
+    let _com = ComGuard::new();
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let gfx = Gfx::new().map_err(|e| format!("D2D factory: {e}"))?;
     let (wic, bmp) = ui::gfx::create_wic_bitmap(WIN_W as u32, WIN_H as u32).map_err(|e| format!("WIC bitmap: {e}"))?;
@@ -806,23 +1041,23 @@ fn render_snapshots(out_dir: &Path) -> Result<(), String> {
 
     let mut cfg = LauncherConfig::default();
     cfg.apply_profile(config::Profile::Equilibrado);
-    let mut health = health::probe_static(&cfg);
-    health = health::scan_caches(&cfg, health);
+    let health = health::probe_full(&cfg);
 
     let mut ui_state = UiState::default();
     if let Some(p) = bench::latest_report(Path::new(&cfg.log_dir))
-        && let Ok(text) = std::fs::read_to_string(&p)
+        && let Ok(text) = bench::read_preview_capped(&p)
     {
         let mut sum = bench::summarize(&text);
         if sum.samples == 0
             && let Some(stderr_line) = text.lines().find(|l| l.starts_with("Log:") || l.starts_with("Log completo:"))
         {
-            let sp = stderr_line.split_once(':').map(|(_, r)| r.trim()).unwrap_or("");
-            if let Ok(st) = std::fs::read_to_string(sp) {
-                sum = bench::summarize(&st);
+            let sp = bench::sanitize_path(stderr_line.split_once(':').map(|(_, r)| r).unwrap_or(""));
+            if !sp.is_empty() {
+                sum = bench::summarize_file(Path::new(sp));
             }
         }
         ui_state.report_path = p.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        ui_state.report_full_path = Some(p);
         ui_state.report_summary = sum;
         ui_state.report_text = text;
     }
@@ -853,6 +1088,7 @@ fn render_snapshots(out_dir: &Path) -> Result<(), String> {
 }
 
 fn run_gui() -> Result<(), String> {
+    let _com = ComGuard::new();
     // SAFETY: standard Win32 window registration and message loop.
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -912,13 +1148,19 @@ fn run_gui() -> Result<(), String> {
         apply_rounded_corners(hwnd, dpi);
 
         let cfg = LauncherConfig::load();
-        let health = health::probe_static(&cfg);
+        let health = health::probe_instant();
         let mut app = App {
             hwnd,
             dpi,
             icon,
             tray_added: false,
             tracking_mouse: false,
+            minimized: false,
+            hidden_to_tray: false,
+            active: true,
+            game_pid: None,
+            last_mx: -100.0,
+            last_my: -100.0,
             timer_ms: 0,
             gfx: None,
             res: None,
@@ -959,6 +1201,7 @@ fn self_test() {
 }
 
 fn main() {
+    restrict_dll_search();
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--self-test") {
         self_test();

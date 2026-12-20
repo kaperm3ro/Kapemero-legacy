@@ -1114,11 +1114,14 @@ pub(crate) unsafe fn texture(
             crate::residency::allocation_error(&e);
             tracing::warn!(error = %e, "no block of texture memory");
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+        if let Some(h) = &heap {
+            if let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)) {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            // Keep VRAM texture pool heaps at NORMAL priority (below Render Targets HIGH,
+            // above L0/upload/staging LOW; adapted from OceanDrive `dd074dcf`).
+            crate::host::set_heap_residency_priority(device, h, D3D12_RESIDENCY_PRIORITY_NORMAL);
         }
         heap
     })?;
@@ -1254,11 +1257,14 @@ pub(crate) fn exact_buffer(device: &ID3D12Device, size: u64) -> Option<(ID3D12Re
             tracing::warn!(error = %e, "no block of exact-view buffer memory");
             return None;
         }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
-        {
-            tracing::warn!(error = %e, "a block of exact-view buffer memory is not resident");
-            return None;
+        if let Some(h) = &heap {
+            if let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device)) {
+                tracing::warn!(error = %e, "a block of exact-view buffer memory is not resident");
+                return None;
+            }
+            // L0 write-back heaps stay at LOW WDDM residency priority so they never
+            // evict dedicated VRAM render targets or textures.
+            crate::host::set_heap_residency_priority(device, h, D3D12_RESIDENCY_PRIORITY_LOW);
         }
         heap
     })?;
