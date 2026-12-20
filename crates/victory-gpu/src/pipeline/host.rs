@@ -775,6 +775,39 @@ fn add_stage_bindings(
     Some(stage)
 }
 
+/// Separates byte-identical high-LOD (`>= 12.0`) static samplers within a
+/// single root signature by stepping duplicate `MaxLOD` values by `+1.0`
+/// (semantically identical for textures up to 4096+ px; preserves explicit
+/// low-LOD clamps such as `MaxLOD == 0.0`).
+/// Adapted from DanShag/deVIant@ee980e4 (GPL-3.0-or-later).
+fn dedup_static_sampler_max_lod(samplers: &mut [D3D12_STATIC_SAMPLER_DESC]) {
+    let key = |s: &D3D12_STATIC_SAMPLER_DESC| {
+        (
+            s.Filter.0,
+            s.AddressU.0,
+            s.AddressV.0,
+            s.AddressW.0,
+            s.MipLODBias.to_bits(),
+            s.MaxAnisotropy,
+            s.ComparisonFunc.0,
+            s.BorderColor.0,
+            s.MinLOD.to_bits(),
+            s.MaxLOD.to_bits(),
+            s.ShaderVisibility.0,
+        )
+    };
+    for i in 1..samplers.len() {
+        if !(12.0..1000.0).contains(&samplers[i].MaxLOD) {
+            continue;
+        }
+        while samplers[..i].iter().any(|prev| key(prev) == key(&samplers[i]))
+            && samplers[i].MaxLOD < 1000.0
+        {
+            samplers[i].MaxLOD += 1.0;
+        }
+    }
+}
+
 impl HostPipeline {
     /// A host pipeline for vertex and pixel shaders with the graphics
     /// state `g`, or for one compute shader.
@@ -904,6 +937,9 @@ impl HostPipeline {
                 },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
             });
+            if crate::host::is_nvidia_adapter() {
+                dedup_static_sampler_max_lod(&mut cs_samplers);
+            }
             let (cs_root, cs_root_blob) =
                 match root_signature(&host.device, &cs_params, &cs_samplers, true) {
                     Ok(root) => root,
@@ -959,6 +995,17 @@ impl HostPipeline {
             let mut gfx_samplers = Vec::new();
             let mut gfx_stages = Vec::new();
             let mut custom_vs_dxil: Option<Vec<u8>> = None;
+            // Mesh as vertex shader (`VICTORY_MESH_VS`): it binds the mesh program's views, as the compute pass does.
+            if emu.vs_mesh {
+                gfx_stages.push(add_stage_bindings(
+                    ms,
+                    D3D12_SHADER_VISIBILITY_VERTEX,
+                    aniso_point_mip_supported,
+                    &mut gfx_params,
+                    &mut gfx_ranges,
+                    &mut gfx_samplers,
+                )?);
+            }
             let ps_code = if let Some(ps) = find("pixel") {
                 gfx_stages.push(add_stage_bindings(
                     ps,
@@ -969,7 +1016,8 @@ impl HostPipeline {
                     &mut gfx_samplers,
                 )?);
                 let t = &ps.translated()?.host;
-                if victory_shader::emit::pascal_bary_on()
+                if !emu.vs_mesh
+                    && victory_shader::emit::pascal_bary_on()
                     && !victory_shader::emit::barycentrics_supported()
                 {
                     match victory_shader::emit::mesh_emu_vs_for_ps(ms.container(), &emu, &t.dxil) {
@@ -987,6 +1035,9 @@ impl HostPipeline {
             } else {
                 D3D12_SHADER_BYTECODE::default()
             };
+            if crate::host::is_nvidia_adapter() {
+                dedup_static_sampler_max_lod(&mut gfx_samplers);
+            }
             let (root, root_blob) =
                 match root_signature(&host.device, &gfx_params, &gfx_samplers, false) {
                     Ok(root) => root,
@@ -1055,7 +1106,7 @@ impl HostPipeline {
                     return None;
                 }
             };
-            tracing::info!(?shaders, indexed = emu.indexed, "host emulated mesh pipeline");
+            tracing::info!(?shaders, indexed = emu.indexed, vs_mesh = emu.vs_mesh, "host emulated mesh pipeline");
             {
                 // How many emulated mesh pipelines draw indexed (`VICTORY_EMU_INDEXED`)
                 // and how many keep the corner path (per-primitive outputs).
@@ -1187,6 +1238,9 @@ impl HostPipeline {
                 &mut ranges,
                 &mut samplers,
             )?);
+        }
+        if crate::host::is_nvidia_adapter() {
+            dedup_static_sampler_max_lod(&mut samplers);
         }
         let (root, root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
             Ok(root) => root,
@@ -2610,5 +2664,43 @@ mod tests {
         if root_signature_cache_on() {
             assert_eq!(a.as_raw(), b.as_raw());
         }
+    }
+
+    #[test]
+    fn dedup_static_sampler_max_lod_separates_identical_high_lod_samplers() {
+        let samp = |reg: u32, filter: D3D12_FILTER, max_lod: f32| D3D12_STATIC_SAMPLER_DESC {
+            Filter: filter,
+            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+            MaxAnisotropy: 1,
+            ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+            BorderColor: D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK,
+            MinLOD: 0.0,
+            MaxLOD: max_lod,
+            ShaderRegister: reg,
+            RegisterSpace: SAMPLER_SPACE,
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
+            ..Default::default()
+        };
+        let mut high = [
+            samp(0, D3D12_FILTER_MIN_MAG_MIP_POINT, 12.0),
+            samp(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
+            samp(2, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
+            samp(3, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 12.0),
+        ];
+        dedup_static_sampler_max_lod(&mut high);
+        assert_eq!(high[0].MaxLOD, 12.0);
+        assert_eq!(high[1].MaxLOD, 12.0);
+        assert_eq!(high[2].MaxLOD, 13.0);
+        assert_eq!(high[3].MaxLOD, 14.0);
+
+        let mut low = [
+            samp(0, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0),
+            samp(1, D3D12_FILTER_MIN_MAG_MIP_LINEAR, 0.0),
+        ];
+        dedup_static_sampler_max_lod(&mut low);
+        assert_eq!(low[0].MaxLOD, 0.0);
+        assert_eq!(low[1].MaxLOD, 0.0);
     }
 }

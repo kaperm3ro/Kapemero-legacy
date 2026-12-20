@@ -800,7 +800,20 @@ fn check(
                     let _ = std::fs::write(format!("{name}.txt"), format!("{}\n{text}", label()));
                 }
             }
-            t.fail(format!("validator: {first}"), label);
+            t.fail(format!("validator: {first}"), &label);
+        }
+    }
+    // Mesh as vertex shader (`VICTORY_MESH_VS`): validate its vertex shader too.
+    if let Some(e) = shader.mesh_emulation.as_mut().filter(|e| e.vs_mesh) {
+        match v.validate(&mut e.vs_dxil) {
+            Ok(()) => t.lines.push(format!("{}  mesh VS validated", label())),
+            Err(text) => {
+                let first = text.lines().find(|l| l.contains("error")).unwrap_or("").to_owned();
+                if let Ok(dir) = std::env::var("VICTORY_EMIT_DUMP") {
+                    let _ = std::fs::write(format!("{dir}/meshvs_fail_{}.dxil", t.lines.len()), &e.vs_dxil);
+                }
+                t.fail(format!("validator (mesh VS): {first}"), &label);
+            }
         }
     }
 }

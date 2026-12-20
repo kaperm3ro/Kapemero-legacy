@@ -38,6 +38,8 @@ const SPARE_KEPT: usize = 64;
 const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
+/// Latest reported local VRAM budget in bytes (0 if unknown).
+static LAST_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// Whether dedicated VRAM is at or above `budget - VICTORY_VRAM_MARGIN_MB`
 /// (only active when `VICTORY_VRAM_MARGIN_MB > 0`): stops placing into sparse
 /// (>50% empty) blocks, refuses growing new dedicated blocks, and returns
@@ -79,6 +81,9 @@ fn staging_kept() -> usize {
 /// on 8 GiB cards or `VICTORY_POOL_SPARE_BLOCKS`), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    if let Some([budget, ..]) = memory {
+        LAST_BUDGET.store(budget, Ordering::Relaxed);
+    }
     let margin = crate::resource::vram_margin_bytes();
     let over_line = margin > 0
         && memory.is_some_and(|[budget, used, ..]| {
@@ -86,13 +91,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         });
     OVER_LINE.store(over_line, Ordering::Relaxed);
     if !crate::residency::on() {
-        let limit = if over_line { 0 } else { spares(memory, crate::host::keep_freed()) };
+        let vram_pressure = crate::residency::vram_pressured();
+        let limit = if over_line {
+            0
+        } else {
+            spares(memory, crate::host::keep_freed() && !vram_pressure)
+        };
         SPARES.store(limit, Ordering::Relaxed);
-        if over_line {
+        if over_line || vram_pressure {
             let tick = now();
             if let Ok(mut pool) = TEXTURES.try_lock() {
-                pool.drain_sparse = true;
-                pool.reclaim(tick, 0, true);
+                pool.drain_sparse = over_line;
+                pool.reclaim(tick, limit, true);
             }
         } else if let Ok(mut pool) = TEXTURES.try_lock() {
             pool.drain_sparse = false;
@@ -148,6 +158,19 @@ fn spares(memory: Option<[u64; 4]>, keep: bool) -> usize {
 
 fn spares_for(memory: Option<[u64; 4]>, keep: bool, block: u64, cap: Option<usize>) -> usize {
     match memory {
+        Some([budget, used, ..]) if crate::residency::is_small_vram(budget) => {
+            let pct = u128::from(used) * 100;
+            if pct >= u128::from(budget) * 86 {
+                0
+            } else if !keep || pct >= u128::from(budget) * 82 {
+                1
+            } else if pct >= u128::from(budget) * 75 {
+                SPARE
+            } else {
+                let auto_cap = ((128u64 << 20) / block.max(1)).clamp(SPARE as u64, 8) as usize;
+                cap.unwrap_or(auto_cap)
+            }
+        }
         Some([budget, used, ..]) if keep && u128::from(used) * 100 < u128::from(budget) * 85 => {
             // Keep synthetic unit-test budgets (< 512 MiB) uncapped; cap real <= 9 GiB GPUs at ~128 MiB of idle blocks.
             let auto_cap = if (512 << 20..=9 << 30).contains(&budget) {
@@ -187,9 +210,24 @@ pub(crate) fn on() -> bool {
 /// `indirect::tests::new_blocks_under_readers` never loses it). A block that
 /// every submission begun before its making has left behind ([`Ripe`]) has
 /// no such lists: pieces are cut from those first.
+fn ahead_override() -> Option<usize> {
+    static OVERRIDE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *OVERRIDE.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()))
+}
+
+fn ahead_for(override_val: Option<usize>, budget: Option<u64>) -> usize {
+    if let Some(n) = override_val {
+        return n;
+    }
+    match budget {
+        Some(b) if crate::residency::is_small_vram(b) => 4,
+        _ => 12,
+    }
+}
+
 fn ahead() -> usize {
-    static AHEAD: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *AHEAD.get_or_init(|| std::env::var("VICTORY_RIPE_BLOCKS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(12))
+    let b = LAST_BUDGET.load(Ordering::Relaxed);
+    ahead_for(ahead_override(), (b != 0).then_some(b))
 }
 
 /// Submissions begun and finished ([`crate::host::submissions`]), and how
@@ -1665,6 +1703,22 @@ mod tests {
         pool.give(p1b, REST + 2);
         pool.reclaim(2 * REST + 3, 0, true);
         assert_eq!(pool.blocks(), 1, "emptied sparse block returned immediately with 0 spares");
+    }
+
+    #[test]
+    fn small_vram_caps_spare_blocks_and_ripe_ahead() {
+        const MIB: u64 = 1 << 20;
+        const GIB: u64 = 1 << 30;
+        let rx580 = 6656 * MIB;
+        assert_eq!(spares_for(Some([rx580, 4200 * MIB, 0, 0]), true, BLOCK, None), 2);
+        assert_eq!(spares_for(Some([rx580, 5100 * MIB, 0, 0]), true, BLOCK, None), SPARE);
+        assert_eq!(spares_for(Some([rx580, 5500 * MIB, 0, 0]), true, BLOCK, None), 1);
+        assert_eq!(spares_for(Some([rx580, 5800 * MIB, 0, 0]), true, BLOCK, None), 0);
+        assert_eq!(spares_for(Some([rx580, 4200 * MIB, 0, 0]), false, BLOCK, None), 1);
+        assert_eq!(spares_for(Some([16 * GIB, 10 * GIB, 0, 0]), true, BLOCK, None), SPARE_KEPT);
+        assert_eq!(ahead_for(None, Some(rx580)), 4);
+        assert_eq!(ahead_for(None, Some(16 * GIB)), 12);
+        assert_eq!(ahead_for(Some(8), Some(rx580)), 8);
     }
 
     #[test]

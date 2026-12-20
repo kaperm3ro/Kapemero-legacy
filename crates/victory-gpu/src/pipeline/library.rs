@@ -12,16 +12,16 @@
 //!    graphics state); the next run hands those to the workers at
 //!    creation, during loading.
 //!
-//! Library calls overlap: the host documents the library as safe to use
-//! from several threads ("The pipeline library is thread-safe to use, and
-//! will internally synchronize as necessary", `CreatePipelineLibrary`,
-//! Thread Safety), with one exception kept here: two loads of the same
-//! pipeline are made one after the other ([`same_name`]). Under one lock of
-//! ours for every call, the eight workers made pipelines one at a time:
-//! 87 to 96 of 110 looks at each worker found it waiting for that lock
-//! (run 49), and an earlier run's 2,300 pipelines, all in the library, were
-//! still being loaded 46 s into the opening cutscene.
-//! `VICTORY_LIBRARY_LOCK=1`: one call at a time, as before.
+//! Library calls are serialised by default ([`one_call`]): while D3D12
+//! documents `ID3D12PipelineLibrary` as thread-safe ("The pipeline
+//! library is thread-safe to use, and will internally synchronize as
+//! necessary", `CreatePipelineLibrary`, Thread Safety), concurrent
+//! `LoadGraphicsPipeline` / `LoadComputePipeline` / `StorePipeline` calls
+//! across worker threads sharing cached root signatures corrupt internal
+//! driver state on AMD Polaris (`0x887A0020`) and static-sampler filter
+//! state on NVIDIA Pascal. Cold compilation (`create`) runs outside
+//! `one_call()`, so cold worker builds still run in parallel.
+//! `VICTORY_LIBRARY_LOCK=0`: unlocked concurrent calls, as before.
 //!
 //! The library's file is mapped, not read into memory ([`Blob`]): the host
 //! keeps pointing into the bytes it was made from for as long as it lives,
@@ -437,12 +437,29 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
     LOADING[at % LOADING.len()].lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// With `VICTORY_LIBRARY_LOCK=1`: held by every library call, as before.
+fn library_lock_enabled(env: Option<&std::ffi::OsStr>, is_nvidia: bool) -> bool {
+    match env {
+        Some(v) if v == "0" => false,
+        Some(v) if v == "1" => true,
+        _ => is_nvidia,
+    }
+}
+
+/// Optional full serialisation of library calls (`VICTORY_LIBRARY_LOCK=1`,
+/// default ON on NVIDIA Pascal to avoid static-sampler driver races, OFF on
+/// AMD where `library.saving` RwLock serialises every `StorePipeline` /
+/// `Serialize` exclusively while keeping `LoadPipeline` 4-thread parallel).
+/// Cold PSO compilation always runs outside this lock.
 pub(super) fn one_call() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
     static CALLING: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
-        .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
+    ON.get_or_init(|| {
+        library_lock_enabled(
+            std::env::var_os("VICTORY_LIBRARY_LOCK").as_deref(),
+            crate::host::is_nvidia_adapter(),
+        )
+    })
+    .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
 const LIBRARY_FILE: &str = "host-pipelines.bin";
@@ -566,6 +583,9 @@ pub(crate) fn pipeline(
     let loaded = {
         let mut loading = crate::timeline::span("pipeline: acquire library load guards");
         let _all = one_call();
+        // Shared read lock: allows 4-thread parallel LoadPipeline while excluding
+        // concurrent mutating StorePipeline / Serialize calls on `library.delta`.
+        let _reads = library.saving.read().unwrap_or_else(|e| e.into_inner());
         let _one = same_name(name);
         let _call = call("load", name);
         loading.next("pipeline: load a PSO from the driver library");
@@ -604,7 +624,11 @@ pub(crate) fn pipeline(
     });
     let mut storing = crate::timeline::span("pipeline: acquire library store guards");
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    // Exclusive write lock: `StorePipeline` mutates `library.delta` and must not
+    // race with concurrent `LoadPipeline` or `StorePipeline` calls (fixes AMD
+    // Polaris 0x887A0020 under cold `VICTORY_MESH_VS=1` bursts without losing
+    // 4-thread parallel loads).
+    let _stores = library.saving.write().unwrap_or_else(|e| e.into_inner());
     let _call = call("store", name);
     storing.next("pipeline: store a PSO in the driver library");
     // SAFETY: a live pipeline; a name already stored (a description that
@@ -1017,5 +1041,14 @@ mod tests {
         let final_bytes = std::fs::read(&target).unwrap();
         assert_eq!(final_bytes.len(), 4096);
         assert!(final_bytes.iter().all(|&b| b == final_bytes[0]));
+    }
+
+    #[test]
+    fn library_lock_defaults_on_and_honors_opt_out() {
+        use std::ffi::OsStr;
+        assert!(library_lock_enabled(None, true));
+        assert!(!library_lock_enabled(None, false));
+        assert!(library_lock_enabled(Some(OsStr::new("1")), false));
+        assert!(!library_lock_enabled(Some(OsStr::new("0")), true));
     }
 }

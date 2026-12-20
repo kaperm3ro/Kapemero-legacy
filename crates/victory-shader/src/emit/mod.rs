@@ -307,6 +307,9 @@ pub fn mesh_emu_tag() -> Option<&'static [u8]> {
         if emu_pack_on() {
             t.extend_from_slice(b"VICTORY_EMU_PACK=1;");
         }
+        if lower::mesh_vs_on() {
+            t.extend_from_slice(b"VICTORY_MESH_VS=1;");
+        }
         (!t.is_empty()).then_some(t)
     })
     .as_deref()
@@ -500,6 +503,10 @@ pub struct MeshEmulation {
     /// data in the slot (`capacity * group_stride_bytes`), and `vs_dxil` is
     /// drawn indexed (its vertex index: `group * max_vertices + vertex`).
     pub indexed: bool,
+    /// Mesh as vertex shader (`lower::mesh_vs_on`): `vs_dxil` is the mesh
+    /// program itself, binding what the compute pass binds; a slot holds its
+    /// group's id (`group_stride_bytes` 4), no vertices.
+    pub vs_mesh: bool,
 }
 
 /// Read-only diagnostics census metadata for an emulated mesh shader
@@ -4665,6 +4672,7 @@ mod barycentric_tests {
             max_primitives: 64,
             group_stride_bytes: 4 * 64 + 4 * 64 * 8,
             indexed: false,
+            vs_mesh: false,
         };
         let mut custom_vs = super::mesh_emu_vs_for_ps(&ms_bytes, &emu, &ps.dxil)
             .expect("mesh_emu_vs_for_ps")

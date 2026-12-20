@@ -22,7 +22,10 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENCY").is_some_and(|v| v == "1"))
 }
 const GIB: u64 = 1 << 30;
+const SMALL_VRAM_BUDGET: u64 = 8 * GIB;
 static PRESSURED: AtomicBool = AtomicBool::new(false);
+static VRAM_PRESSURED: AtomicBool = AtomicBool::new(false);
+static VRAM_CRITICAL: AtomicBool = AtomicBool::new(false);
 /// The card's share of the PC's memory (DXGI's non-local budget, which Windows
 /// caps at half the RAM) is nearly used up: [`SHARED`]'s levels.
 static SHARED_PRESSURED: AtomicBool = AtomicBool::new(false);
@@ -249,6 +252,73 @@ pub(crate) fn pressured() -> bool {
     PRESSURED.load(Ordering::Relaxed) || SHARED_PRESSURED.load(Ordering::Relaxed)
 }
 
+pub(crate) fn vram_pressured() -> bool {
+    VRAM_PRESSURED.load(Ordering::Relaxed)
+}
+
+pub(crate) fn vram_critical() -> bool {
+    VRAM_CRITICAL.load(Ordering::Relaxed)
+}
+
+pub(crate) fn is_small_vram(budget: u64) -> bool {
+    (GIB..=SMALL_VRAM_BUDGET).contains(&budget)
+}
+
+pub(crate) fn is_vram_critical(budget: u64, used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    if is_small_vram(budget) {
+        u128::from(used) * 100 >= u128::from(budget) * 91 || budget.saturating_sub(used) < 600 * MIB
+    } else {
+        u128::from(used) * 100 >= u128::from(budget) * 94
+    }
+}
+
+fn next_vram_pressure(was: bool, budget: u64, used: u64) -> bool {
+    if budget == 0 {
+        return false;
+    }
+    if is_small_vram(budget) {
+        if was {
+            u128::from(used) * 100 >= u128::from(budget) * 74 || budget.saturating_sub(used) < 1400 * MIB
+        } else {
+            u128::from(used) * 100 >= u128::from(budget) * 80 || budget.saturating_sub(used) < 1100 * MIB
+        }
+    } else if was {
+        u128::from(used) * 100 >= u128::from(budget) * 82
+    } else {
+        u128::from(used) * 100 >= u128::from(budget) * 88
+    }
+}
+
+/// Refreshes local VRAM pressure hysteresis from the latest DXGI memory query.
+/// Adapted from DanShag/deVIant@ee980e4 (GPL-3.0-or-later).
+pub(crate) fn refresh_vram(video_memory: Option<[u64; 4]>) {
+    let Some([budget, used, ..]) = video_memory else { return };
+    VRAM_CRITICAL.store(is_vram_critical(budget, used), Ordering::Relaxed);
+    let was = VRAM_PRESSURED.load(Ordering::Relaxed);
+    let next = next_vram_pressure(was, budget, used);
+    if next != was {
+        VRAM_PRESSURED.store(next, Ordering::Relaxed);
+        if next {
+            tracing::warn!(
+                frame = crate::frame::current(),
+                vram_used_mib = used >> 20,
+                vram_budget_mib = budget >> 20,
+                "local VRAM pressure: tightening texture pool spares and speculative prefetch"
+            );
+        } else {
+            tracing::info!(
+                frame = crate::frame::current(),
+                vram_used_mib = used >> 20,
+                vram_budget_mib = budget >> 20,
+                "local VRAM pressure cleared"
+            );
+        }
+    }
+}
+
 /// Whether DXGI shared GPU memory itself is at or above its 85%/75% pressure band
 /// (independent of physical-RAM headroom, which stays low on 16 GB PCs even when
 /// page-file commit and shared GPU budget have gigabytes free).
@@ -384,5 +454,19 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn small_vram_pressure_enters_and_recovers_with_hysteresis() {
+        let budget = 7067 * MIB;
+        assert!(!next_vram_pressure(false, budget, 5500 * MIB));
+        assert!(next_vram_pressure(false, budget, 5700 * MIB));
+        assert!(next_vram_pressure(true, budget, 5500 * MIB));
+        assert!(!next_vram_pressure(true, budget, 5200 * MIB));
+        assert!(!is_vram_critical(budget, 6000 * MIB));
+        assert!(is_vram_critical(budget, 6480 * MIB));
+        assert!(is_vram_critical(budget, 6600 * MIB));
+        assert!(!is_vram_critical(16 * GIB, 14 * GIB));
+        assert!(is_vram_critical(16 * GIB, 15 * GIB + 128 * MIB));
     }
 }

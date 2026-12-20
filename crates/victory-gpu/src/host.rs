@@ -443,12 +443,26 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
 /// 80 %, of which 13,000 were made and uploaded again.)
 pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
     const KEPT_MS: u64 = 600_000;
+    const LONG_MS: u64 = 30_000;
     const IDLE_MS: u64 = 5_000;
     const SHORT_MS: u64 = 3_000;
+    const MODERATE_MS: u64 = 2_500;
+    const HIGH_MS: u64 = 1_000;
     if budget == 0 {
         return (IDLE_MS, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
+    if crate::residency::is_small_vram(budget) {
+        return if used < share(75) {
+            (KEPT_MS, u64::MAX)
+        } else if used < share(80) {
+            (LONG_MS, u64::MAX)
+        } else if used < share(86) {
+            (MODERATE_MS, used - share(76))
+        } else {
+            (HIGH_MS, used - share(74))
+        };
+    }
     if used < share(85) {
         (KEPT_MS, u64::MAX)
     } else if used < share(93) {
@@ -485,7 +499,8 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
         return NORMAL_MS;
     }
     let used_pct = (u128::from(used) * 100) / u128::from(budget);
-    if used_pct >= 85 {
+    let small = crate::residency::is_small_vram(budget);
+    if used_pct >= if small { 84 } else { 85 } {
         HIGH_MS
     } else if used_pct >= 75 {
         MODERATE_MS
@@ -865,7 +880,8 @@ fn sweep() {
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
-    if now < last + 1000
+    let cadence = if crate::residency::vram_critical() { 500 } else { 1000 };
+    if now < last + cadence
         || LAST
             .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
             .is_err()
@@ -903,7 +919,9 @@ fn sweep() {
             }
         }
     }
-    crate::pool::room(host().and_then(|h| h.video_memory()));
+    let vram = host().and_then(|h| h.video_memory());
+    crate::residency::refresh_vram(vram);
+    crate::pool::room(vram);
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
@@ -17060,6 +17078,13 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(vram_keep(100 * gib, 95 * gib), (3_000, 11 * gib));
         assert_eq!(vram_keep(100 * gib, 120 * gib), (3_000, 36 * gib));
         assert_eq!(vram_keep(0, 7).0, 5_000);
+        // <= 8 GiB cards tighten retention thresholds early to avoid PCIe L0 spill.
+        let mib = 1 << 20;
+        let rx580 = 6656 * mib;
+        assert_eq!(vram_keep(rx580, 4800 * mib), (600_000, u64::MAX));
+        assert_eq!(vram_keep(rx580, 5100 * mib), (30_000, u64::MAX));
+        assert_eq!(vram_keep(rx580, 5500 * mib).0, 2_500);
+        assert_eq!(vram_keep(rx580, 6000 * mib).0, 1_000);
     }
 
     #[test]
